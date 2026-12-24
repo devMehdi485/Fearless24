@@ -14,6 +14,7 @@ from fearless import codemods, config, dataset, reports, sandbox, source
 from fearless.agents import Investigator, Sentinel, Surgeon
 from fearless.brain import Brain
 from fearless.bus import MemoryBus
+from fearless.honeypot import Honeypot
 from fearless.llm import LLMError, ModelClient, UnitBudget, parse_json, quote_untrusted
 from test_sandbox import APP, CASES
 
@@ -327,6 +328,18 @@ def test_surgeon_does_not_insist_when_the_model_is_down(model):
     assert (result["status"], result["engine"], result["attempts"], len(llm.requests)) == ("ready", "codemod", 2, 1)
 
 
+def test_surgeon_asks_again_without_reasoning_when_the_model_thinks_for_too_long(model, monkeypatch):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "A2Agent")
+    monkeypatch.setattr(config, "SURGEON_THINKS", 1)
+    endless = {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}
+    llm = model(endless, answer_with(GOOD))
+    result, _ = operate(llm)
+    assert (result["status"], result["engine"], result["attempts"]) == ("ready", config.SURGEON_MODEL, 2)
+    assert ["thinking" in request for request in llm.requests] == [False, True]
+    llm = model(endless)  # it does not even stop then: no third try
+    assert operate(llm)[0]["engine"] == "codemod" and len(llm.requests) == 2
+
+
 def test_refusals_name_the_mistake():
     """Real slips of a real model: it can only correct what the refusal points at."""
     login, customers = (source.handler_named(APP, name).source for name in ("login", "customers"))
@@ -399,6 +412,40 @@ def test_conclusive_evidence_cannot_be_talked_away(model, monkeypatch):
     soft = {**INCIDENT, "timeline": [], "certain": False, "status": "investigating", "score": 62}
     asyncio.run(brain._investigate(soft))
     assert soft["status"] == "dismissed" and soft["shape"] in brain.cleared
+
+
+def test_a_half_hearted_all_clear_closes_nothing(model):
+    brain = Brain(None, None, None, FakeStore(), model('{"verdict": "benign", "confidence": 58, "summary": "Probably nothing."}'))
+    alert = {**INCIDENT, "timeline": [], "certain": False, "status": "investigating", "score": 70}
+    asyncio.run(brain._investigate(alert))
+    assert alert["status"] == "watching" and not brain.cleared
+
+
+def test_the_investigator_looks_again_when_the_visitor_went_on(model):
+    llm = model('{"verdict": "uncertain", "confidence": 60}', '{"verdict": "benign", "confidence": 90}')
+    brain, real_chat = Brain(None, None, None, FakeStore(), llm), llm.chat
+    alert = {**INCIDENT, "timeline": [], "certain": False, "status": "investigating", "score": 70}
+
+    async def chat(*args, **options):
+        alert["count"] += 1  # another request arrives while the model is thinking
+        return await real_chat(*args, **options)
+
+    llm.chat = chat
+    asyncio.run(brain._investigate(alert))
+    assert len(llm.requests) == 2 and alert["status"] == "dismissed"  # twice, not for ever
+
+
+def test_every_password_in_a_decoy_file_is_bait(model):
+    """A real answer of a real model: the thief took the first password, and nobody was watching that one."""
+    body = 'APP_ENV=production\nDB_PASSWORD=local-dev-only\nmail_pass: "mailpass-2024"\nSMTP_PASS = x1\nPORT=587\n<input type="password" name="p">'
+    pot = Honeypot(model(json.dumps({"status": 200, "content_type": "text/plain", "body": body})), None)
+    lines = asyncio.run(pot._write_page("/.env"))["body"].splitlines()
+    stolen = [lines[1].split("=")[1], lines[2].split('"')[1], lines[3].split("= ")[1]]
+    assert len(set(stolen)) == 1 and pot.bait_in(stolen, None)[0] == "decoy password"
+    assert [lines[0], *lines[4:]] == ["APP_ENV=production", "PORT=587", '<input type="password" name="p">']
+    pot = Honeypot(model('{"status": 200, "body": "APP_ENV=production"}'), None)
+    last = asyncio.run(pot._write_page("/.env"))["body"].splitlines()[-1]
+    assert last.startswith("ADMIN_PASSWORD=") and pot.bait_in([last.split("=")[1]], None)
 
 
 def test_investigator_reports_when_the_model_failed(model):

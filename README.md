@@ -61,7 +61,7 @@ visitor ──> Gateway ──────────────> real shop
 
 - **A copy of the traffic cannot block anything.** That is why the quick checks sit in the request path and only the models run beside it.
 - **Similarity alone never blocks.** An exact match of a payload's shape does; a merely similar one needs a signature as well.
-- **The agents read text written by attackers.** So a model can raise a risk score but not lower it, cannot dismiss conclusive evidence, and its code must pass an allow-list, the sandbox and a human.
+- **The agents read text written by attackers.** So a model can raise a risk score but not lower it, cannot dismiss conclusive evidence, closes other alerts only when it is at least 75% sure, and its code must pass an allow-list, the sandbox and a human.
 - **A model's word alone moves nobody.** When only the AI finds a request suspicious, the sandbox replays it. The visitor is moved to the decoy only if that text does real damage; otherwise the incident stays under watch for a human.
 - **No Docker, no patch.** AI-written code never runs untested on the host.
 

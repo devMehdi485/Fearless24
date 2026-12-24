@@ -35,6 +35,10 @@ class CannotPay(LLMError):
     """The key is refused or the account is short of credit. Trying again at once is pointless."""
 
 
+class ThoughtTooLong(LLMError):
+    """The model used up its tokens on reasoning. It may still answer when asked not to reason."""
+
+
 class UnitBudget:
     """A first-come, first-served semaphore where each holder takes several units."""
 
@@ -139,6 +143,8 @@ class ModelClient:
             self.last_error = str(error) or type(error).__name__
             if isinstance(error, CannotPay):
                 self.paused[agent] = (time.monotonic() + PAUSE, self.last_error)
+            if isinstance(error, ThoughtTooLong):
+                raise
             raise LLMError(self.last_error) from error
         finally:
             stats["seconds"] += time.monotonic() - started
@@ -235,7 +241,7 @@ class ModelClient:
         """Reasoning models think first, in the text or in a separate field. Only the conclusion counts."""
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
         if "<think>" in text or (not text and finish_reason == "length"):
-            raise LLMError(f"{model} ran out of tokens while reasoning")
+            raise ThoughtTooLong(f"{model} ran out of tokens while reasoning")
         if not text:
             raise LLMError(f"{model} sent an empty answer")
         return text

@@ -13,7 +13,7 @@ import logging
 import re
 
 from . import codemods, config, sandbox, source
-from .llm import LLMError, UNTRUSTED_NOTICE, parse_json, quote_untrusted
+from .llm import LLMError, ThoughtTooLong, UNTRUSTED_NOTICE, parse_json, quote_untrusted
 
 log = logging.getLogger("fearless.agents")
 
@@ -185,7 +185,7 @@ class Surgeon:
             raise source.PatchRejected("the answer held no complete <function>...</function> section")
         return parts
 
-    async def _ask(self, code, handler, incident, damage, refusals):
+    async def _ask(self, code, handler, incident, damage, refusals, think):
         context = code.split("\n@app.", 1)[0]
         user = (
             f"Vulnerability: {NAMES[incident['attack_type']]}. {self.GUIDANCE[incident['attack_type']]}\n"
@@ -196,8 +196,8 @@ class Surgeon:
         if refusals:
             user += "\nEarlier attempts were refused. Avoid repeating them:\n" + "\n".join(f"- {reason}" for reason in refusals)
         return self.parse(await self.llm.chat("surgeon", config.SURGEON_MODEL, config.SURGEON_UNITS, self.SYSTEM, user,
-                                              max_tokens=5000 if config.SURGEON_THINKS else 2000, timeout=120,
-                                              temperature=0.1 + 0.2 * len(refusals), think=bool(config.SURGEON_THINKS)))
+                                              max_tokens=5000 if think else 2000, timeout=120,
+                                              temperature=0.1 + 0.2 * len(refusals), think=think))
 
     async def operate(self, code, incident, plan, regressions, progress):
         """Returns {"status": "ready" | "not_vulnerable" | "failed" | "unverified", ...}."""
@@ -216,6 +216,7 @@ class Surgeon:
         progress(f"Exploit confirmed: {damage}")
 
         refusals, engines, number, model_down = [], ["model"] * self.ATTEMPTS * self.llm.enabled + ["codemod"], 0, False
+        think = bool(config.SURGEON_THINKS)
         for kind in engines:
             if kind == "model" and model_down:  # the client has already retried
                 continue
@@ -224,13 +225,17 @@ class Surgeon:
             try:
                 if kind == "model":
                     progress(f"Writing patch, attempt {number} ({engine})")
-                    proposal = await self._ask(code, handler, incident, damage, refusals)
+                    proposal = await self._ask(code, handler, incident, damage, refusals, think)
                 else:
                     progress("Applying a rule-based fix (codemod)")
                     proposal = codemods.propose(incident["attack_type"], handler.source)
                 source.check_policy(proposal["imports"], proposal["helpers"], proposal["function"], handler.source)
                 patched = source.splice(code, handler.name, proposal["imports"], proposal["helpers"], proposal["function"])
             except LLMError as error:
+                if think and isinstance(error, ThoughtTooLong):
+                    progress(f"{error}. Asking again without reasoning.")
+                    think = False
+                    continue
                 progress(f"The model was not available: {error}")
                 model_down = True
                 continue

@@ -46,6 +46,15 @@ def test_what_the_rules_cannot_decide_goes_to_the_sentinel(value):
     assert REVIEW_AT <= max(signal.score for signal in inspect(get(search=value))) < 60
 
 
+def test_secret_files_are_a_certain_attack_and_guessed_pages_are_not():
+    def risk(path):
+        return max((signal.score for signal in inspect(get(path))), default=0)
+
+    assert all(risk(path) >= TRAP_AT for path in ("/.env", "/.env.local", "/.git/config", "/.aws/credentials", "/backup.sql", "/db-2026.tar.gz"))
+    assert all(risk(path) == 70 for path in ("/admin", "/wp-login.php", "/backup", "/config"))
+    assert all(risk(path) < REVIEW_AT for path in ("/", "/products/2", "/environment", "/database-lamp"))
+
+
 def test_plain_search_needs_no_model():
     assert max([s.score for s in inspect(get(search="lamp"))], default=0) < REVIEW_AT
 

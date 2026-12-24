@@ -122,7 +122,7 @@ async def recon():
         await eve.get("/admin")
         leaked = (await eve.get("/.env")).text
         await eve.get("/backup.sql")
-        password = next((line.split("=", 1)[1].strip(" \"'") for line in leaked.splitlines() if "PASSWORD" in line.upper() and "=" in line), "none")
+        password = next((line.split("=", 1)[1].strip(" \"'") for line in leaked.splitlines() if "PASS" in line.upper() and "=" in line), "none")
     async with attacker("198.51.100") as partner:  # somebody else tries the stolen password
         await partner.login("admin", password)
         return f"{partner.ip} used the password leaked to {eve.ip}"

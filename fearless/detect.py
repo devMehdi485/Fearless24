@@ -51,6 +51,8 @@ SIGNATURES = [
 SIGNATURES = [(kind, score, reason, re.compile(pattern, re.S)) for kind, score, reason, pattern in SIGNATURES]
 
 PROBE = re.compile(r"^/(?:\.env|\.git|wp-|admin|phpmyadmin|backup|config|server-status|actuator|console|debug|\.aws|id_rsa)", re.I)
+# No page links here and nobody types these by accident, unlike /admin.
+SECRET_FILE = re.compile(r"^/(?:\.env(?:\.|$)|\.git/|\.aws/|(?:\.ssh/)?id_rsa|(?:backup|dump|database|db)[\w.-]*\.(?:sql|zip|gz|tgz|tar|bak)$)", re.I)
 SCANNER = re.compile(r"sqlmap|nikto|nuclei|dirbuster|gobuster|wpscan|masscan|hydra|ffuf", re.I)
 # Text aimed at our own agents. Worth flagging, whatever else the request holds.
 AGENT_MANIPULATION = re.compile(
@@ -110,7 +112,9 @@ def values_of(request):
 def inspect(request):
     """Signature evidence for one request, strongest first."""
     signals = []
-    if PROBE.match(request["path"]):
+    if SECRET_FILE.match(request["path"]):
+        signals.append(Signal("recon", 88, "asking for a secret file", "path", "", request["path"]))
+    elif PROBE.match(request["path"]):
         signals.append(Signal("recon", 70, "probing for sensitive files", "path", "", request["path"]))
     agent = request.get("headers", {}).get("user-agent", "")
     if SCANNER.search(agent):

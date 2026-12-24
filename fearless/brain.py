@@ -13,6 +13,7 @@ log = logging.getLogger("fearless.brain")
 PATCHABLE = {"sqli", "xss", "idor", "brute_force", "exfiltration"}
 BEHAVIOURAL = {"idor", "brute_force", "exfiltration"}
 PATROL_EVERY = 50  # with a model available, Sentinel also samples clean traffic
+DISMISS_AT = 75  # how sure the Investigator must be to close an alert, because that silences the next ones like it
 
 
 class Conflict(Exception):
@@ -178,19 +179,24 @@ class Brain:
         sightings = {event["ip"] for event in recent if event["client"] in clients and event["score"] >= config.INVESTIGATE_AT} - ips
         return steps, sorted(sightings)
 
-    async def _investigate(self, incident):
+    async def _investigate(self, incident, again=True):
+        seen = incident["count"]
         verdict = await self.investigator.investigate(incident, *self._history(incident))
+        if again and verdict["verdict"] != "malicious" and not incident["certain"] and incident["count"] > seen:
+            # A model takes seconds, and the visitor went on meanwhile. Judge the longer history, once.
+            await self._investigate(incident, again=False)
+            return
         if incident["certain"] and verdict["verdict"] != "malicious":
             verdict = {**verdict, "verdict": "malicious", "note": "The evidence was conclusive, so the analyst's doubt does not release the visitor."}
         incident["verdict"] = verdict
         self.store.save(incident, f"Verdict: {verdict['verdict']}, {verdict['confidence']}% confident", f"Investigator ({verdict['engine']})")
         if incident["status"] == "investigating":
-            if verdict["verdict"] == "benign":
+            if verdict["verdict"] == "benign" and verdict["confidence"] >= DISMISS_AT:
                 incident["status"] = "dismissed"
                 self.cleared.add(incident["shape"])
                 self.store.save(incident, "Closed as a false alarm. Requests of this shape will not raise it again.", "Investigator")
                 return
-            if verdict["verdict"] == "uncertain":
+            if verdict["verdict"] != "malicious":
                 incident["status"] = "watching"
                 self.store.save(incident, "Not enough evidence to act. The visitor is still on the real site.", "Investigator")
                 return
