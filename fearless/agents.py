@@ -63,7 +63,7 @@ class Sentinel:
         user = f"Request:\n{quote_untrusted(request)}\nRule findings: {[signal['reason'] for signal in event['signals']] or 'none'}"
         try:
             answer = parse_json(await self.llm.chat("sentinel", config.SENTINEL_MODEL, config.SENTINEL_UNITS,
-                                                    self.SYSTEM, user, max_tokens=200, timeout=20))
+                                                    self.SYSTEM, user, max_tokens=200, timeout=20, think=False))
         except LLMError as error:
             log.info("Sentinel falls back to rules: %s", error)
             return fallback
@@ -109,7 +109,7 @@ class Investigator:
         )
         try:
             answer = parse_json(await self.llm.chat("investigator", config.INVESTIGATOR_MODEL, config.INVESTIGATOR_UNITS,
-                                                    self.SYSTEM, user, max_tokens=4000, timeout=180))
+                                                    self.SYSTEM, user, max_tokens=2500, timeout=180))
         except LLMError as error:
             log.info("Investigator falls back to rules: %s", error)
             return {**fallback, "note": f"The model was not available: {error}"}
@@ -196,7 +196,8 @@ class Surgeon:
         if refusals:
             user += "\nEarlier attempts were refused. Avoid repeating them:\n" + "\n".join(f"- {reason}" for reason in refusals)
         return self.parse(await self.llm.chat("surgeon", config.SURGEON_MODEL, config.SURGEON_UNITS, self.SYSTEM, user,
-                                              max_tokens=3000, temperature=0.1 + 0.2 * len(refusals), timeout=120))
+                                              max_tokens=2000, temperature=0.1 + 0.2 * len(refusals), timeout=120,
+                                              think=False))
 
     async def operate(self, code, incident, plan, regressions, progress):
         """Returns {"status": "ready" | "not_vulnerable" | "failed" | "unverified", ...}."""
@@ -214,8 +215,11 @@ class Surgeon:
         damage = probe["reason"]
         progress(f"Exploit confirmed: {damage}")
 
-        refusals, engines = [], ["model"] * self.ATTEMPTS * self.llm.enabled + ["codemod"]
-        for number, kind in enumerate(engines, 1):
+        refusals, engines, number, model_down = [], ["model"] * self.ATTEMPTS * self.llm.enabled + ["codemod"], 0, False
+        for kind in engines:
+            if kind == "model" and model_down:  # the client has already retried
+                continue
+            number += 1
             engine = config.SURGEON_MODEL if kind == "model" else "codemod"
             try:
                 if kind == "model":
@@ -228,6 +232,7 @@ class Surgeon:
                 patched = source.splice(code, handler.name, proposal["imports"], proposal["helpers"], proposal["function"])
             except LLMError as error:
                 progress(f"The model was not available: {error}")
+                model_down = True
                 continue
             except (source.PatchRejected, codemods.NoFix) as error:
                 refusals.append(str(error))

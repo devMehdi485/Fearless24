@@ -27,7 +27,7 @@ Everything works without accounts. To use the full set of services, copy `.env.e
 
 | Setting | Without it | With it |
 |---|---|---|
-| `OPENROUTER_API_KEY` | Agents use rules and codemods | Agents use models on OpenRouter |
+| `OPENROUTER_API_KEY` | Agents use rules and codemods | Agents use NVIDIA Nemotron 3 Ultra on OpenRouter |
 | `FEATHERLESS_API_KEY` | | The same on Featherless AI, if there is no OpenRouter key |
 | `REDIS_URL` | In-process queue | Redis Streams (`docker compose up -d`) |
 | `QDRANT_URL` | Qdrant embedded in the program | Qdrant server (`docker compose up -d`) |
@@ -49,9 +49,10 @@ visitor ──> Gateway ──────────────> real shop
 ```
 
 1. **Gateway.** Checks each request with signatures, immune memory and one-minute behaviour windows. This takes about a millisecond and calls no model. Attacks it is certain about never reach the real shop. Everything else passes, and the agents look at a copy afterwards.
-2. **Sentinel** (small model) scores what the rules find odd but not conclusive.
-3. **Investigator** (reasoning model) reads the visitor's whole history, builds the kill chain and dismisses false alarms.
-4. **Surgeon** (coding model) replaces the one vulnerable function. If the model fails three times, a rule-based code transformation takes over.
+2. **Sentinel** (answers without reasoning, for speed) scores what the rules find odd but not conclusive.
+3. **Investigator** (reasons before it answers) reads the visitor's whole history, builds the kill chain and dismisses false alarms.
+4. **Surgeon** replaces the one vulnerable function. If the model fails three times, a rule-based code transformation takes over.
+   Each agent can run on its own model, set in `.env`.
 5. **Sandbox.** A container with no network and no privileges accepts a patch only if the attack worked before, fails now, its variants fail too, every normal feature still works, and earlier fixes hold.
 6. **You** approve. The new version starts next to the old one and takes over without downtime.
 

@@ -123,11 +123,89 @@ def test_problems_inside_a_200_answer(model, monkeypatch):
         assert ask(nonsense)[1] == 1
 
 
+def test_calls_line_up_when_credit_is_short(monkeypatch):
+    """The provider runs one call at a time here. All must get through, in the order they came."""
+    monkeypatch.setattr(config, "LLM_API_KEY", "test-key")
+    real_sleep, busy, finished = asyncio.sleep, [], []
+    monkeypatch.setattr("fearless.llm.asyncio.sleep", lambda _: real_sleep(0.002))
+
+    async def respond(request):
+        name = json.loads(request.content)["messages"][1]["content"]
+        if busy:
+            return httpx.Response(402, json={"error": {"code": 402, "metadata": {"reason": "in_flight_budget_exhausted"}}})
+        busy.append(name)
+        await real_sleep(0.01)
+        finished.append(busy.pop())
+        return httpx.Response(200, json={"choices": [{"message": {"content": name}}]})
+
+    async def run():
+        llm = ModelClient(transport=httpx.MockTransport(respond))
+        return await asyncio.gather(*[llm.chat("t", "m", 1, "s", str(n), timeout=5) for n in range(7)])
+
+    assert asyncio.run(run()) == [str(n) for n in range(7)] and finished == [str(n) for n in range(7)]
+
+
+def test_nobody_waits_for_credit_forever(model, monkeypatch):
+    monkeypatch.setattr("fearless.llm.CREDIT_PATIENCE", 0.2)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr("fearless.llm.asyncio.sleep", lambda _: real_sleep(0.01))
+    refused = httpx.Response(402, json={"error": {"code": 402, "metadata": {"reason": "in_flight_budget_exhausted"}}})
+
+    async def run():
+        llm = model(refused)
+        answers = await asyncio.gather(*[llm.chat("t", "m", 1, "s", "u") for _ in range(4)], return_exceptions=True)
+        return answers, llm.short_of_credit.locked()
+
+    answers, still_locked = asyncio.run(run())
+    assert all(isinstance(answer, LLMError) and "Add credits" in str(answer) for answer in answers) and not still_locked
+
+
+def test_a_flood_does_not_queue_for_an_account_that_cannot_pay(model, monkeypatch):
+    async def run(llm):
+        for _ in range(50):
+            with pytest.raises(LLMError, match="402"):
+                await llm.chat("t", "m", 1, "s", "u")
+        during = len(llm.requests)
+        assert await llm.chat("another agent", "m", 1, "s", "u") == "fine"
+        llm.paused.clear()  # a minute later
+        return during, await llm.chat("t", "m", 1, "s", "u")
+
+    broke = httpx.Response(402, json={"error": {"code": 402, "message": "Insufficient credits"}})
+    assert asyncio.run(run(model(broke, "fine"))) == (1, "fine")
+
+
+def test_a_caller_that_gives_up_leaves_the_budget_intact():
+    async def run():
+        budget = UnitBudget(1)
+        held = await budget.acquire(1)
+        waiters = [asyncio.create_task(budget.acquire(1)) for _ in range(3)]
+        await asyncio.sleep(0)
+        waiters[0].cancel()
+        waiters[1].cancel()
+        budget.release(held)  # wakes the queue before the cancelled callers notice
+        results = await asyncio.gather(*waiters, return_exceptions=True)
+        budget.release(1)
+        return [type(result).__name__ for result in results], budget.free, len(budget.waiting)
+
+    assert asyncio.run(run()) == (["CancelledError", "CancelledError", "int"], 1, 0)
+
+
+def test_quick_agents_skip_the_reasoning(model, monkeypatch):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "OpenRouter")
+    llm = model('{"score": 1}')
+    asyncio.run(Sentinel(llm).assess(event(), "quick"))
+    asyncio.run(Investigator(llm).investigate({**INCIDENT}, [], []))
+    assert llm.requests[0]["reasoning"] == {"enabled": False} and "reasoning" not in llm.requests[1]
+    refused = httpx.Response(400, json={"error": {"code": 400, "message": "Reasoning is mandatory for this endpoint and cannot be disabled."}})
+    llm = model(refused, "fine")
+    assert asyncio.run(llm.chat("t", "m", 1, "s", "u", think=False)) == "fine" and "reasoning" not in llm.requests[1]
+
+
 @pytest.mark.parametrize("openrouter, featherless, provider, investigator", [
-    ("a", "", "OpenRouter", "deepseek/deepseek-r1-0528"),
+    ("a", "", "OpenRouter", "nvidia/nemotron-3-ultra-550b-a55b"),
     ("", "b", "Featherless", "deepseek-ai/DeepSeek-R1-0528"),
-    ("a", "b", "OpenRouter", "deepseek/deepseek-r1-0528"),
-    ("", "", "OpenRouter", "deepseek/deepseek-r1-0528"),
+    ("a", "b", "OpenRouter", "nvidia/nemotron-3-ultra-550b-a55b"),
+    ("", "", "OpenRouter", "nvidia/nemotron-3-ultra-550b-a55b"),
 ])
 def test_the_key_decides_the_provider(monkeypatch, openrouter, featherless, provider, investigator):
     for name in ("OPENROUTER_BASE_URL", "FEATHERLESS_BASE_URL", "INVESTIGATOR_MODEL"):
@@ -196,6 +274,12 @@ def operate(llm):
     if result["status"] == "unverified":
         pytest.skip(result["reason"])
     return result, notes
+
+
+def test_surgeon_does_not_insist_when_the_model_is_down(model):
+    llm = model(401)
+    result, _ = operate(llm)
+    assert (result["status"], result["engine"], result["attempts"], len(llm.requests)) == ("ready", "codemod", 2, 1)
 
 
 def test_refusals_name_the_mistake():

@@ -35,7 +35,7 @@ else:
     LLM_PROVIDER, LLM_API_KEY = "OpenRouter", OPENROUTER_API_KEY
     LLM_BASE_URL = os.environ.get("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
     LLM_UNITS = _int("OPENROUTER_PARALLEL", 8)  # calls at the same time; every model counts as one
-    _models = ("meta-llama/llama-3.1-8b-instruct", 1), ("deepseek/deepseek-r1-0528", 1), ("qwen/qwen3-coder", 1)
+    _models = (("nvidia/nemotron-3-ultra-550b-a55b", 1),) * 3  # quick without reasoning, thorough with it
 SENTINEL_MODEL = os.environ.get("SENTINEL_MODEL") or _models[0][0]
 SENTINEL_UNITS = _int("SENTINEL_UNITS", _models[0][1])
 INVESTIGATOR_MODEL = os.environ.get("INVESTIGATOR_MODEL") or _models[1][0]

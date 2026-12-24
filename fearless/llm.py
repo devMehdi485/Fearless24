@@ -20,10 +20,16 @@ log = logging.getLogger("fearless.llm")
 
 
 RETRY = (408, 429, 500, 502, 503, 504)
+CREDIT_PATIENCE = 20  # seconds to wait for credit before an agent does without the model
+PAUSE = 60  # seconds an agent goes without calls once the account cannot pay or the key is refused
 
 
 class LLMError(Exception):
     pass
+
+
+class CannotPay(LLMError):
+    """The key is refused or the account is short of credit. Trying again at once is pointless."""
 
 
 class UnitBudget:
@@ -46,7 +52,8 @@ class UnitBudget:
             if turn.done() and not turn.cancelled():
                 self.release(units)
             else:
-                self.waiting.remove((units, turn))
+                if (units, turn) in self.waiting:  # _wake() may have dropped it already
+                    self.waiting.remove((units, turn))
                 self._wake()
             raise
         return units
@@ -95,20 +102,28 @@ class ModelClient:
         self.budget = UnitBudget(config.LLM_UNITS)
         self.stats = defaultdict(lambda: {"calls": 0, "errors": 0, "tokens": 0, "seconds": 0.0, "cost": 0.0})
         self.last_error = ""
+        self.short_of_credit = asyncio.Lock()
+        self.paused = {}  # agent -> (until when, why); a big call may be refused while small ones still fit
         self.client = httpx.AsyncClient(
             base_url=config.LLM_BASE_URL.rstrip("/") + "/", transport=transport,
             headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
         )
 
-    async def chat(self, agent, model, units, system, user, max_tokens=800, temperature=0.1, timeout=60):
-        """One answer as text. `timeout` covers waiting for units, retries and the call itself."""
+    async def chat(self, agent, model, units, system, user, max_tokens=800, temperature=0.1, timeout=60, think=True):
+        """One answer as text. `timeout` covers waiting for units, retries and the call itself.
+
+        `think=False` asks a reasoning model to answer at once, for agents that must be quick.
+        """
         if not self.enabled:
             raise LLMError("no model key is configured")
+        until, why = self.paused.get(agent, (0, ""))
+        if time.monotonic() < until:  # so a flood of events does not queue for an account that cannot pay
+            raise LLMError(why)
         stats, started = self.stats[agent], time.monotonic()
         stats["calls"] += 1
         try:
             async with asyncio.timeout(timeout):
-                answer = await self._chat(stats, model, units, system, user, max_tokens, temperature, timeout)
+                answer = await self._chat(stats, model, units, system, user, max_tokens, temperature, timeout, think)
             self.last_error = ""
             return answer
         except TimeoutError as error:
@@ -118,27 +133,29 @@ class ModelClient:
         except (LLMError, httpx.HTTPError) as error:
             stats["errors"] += 1
             self.last_error = str(error) or type(error).__name__
+            if isinstance(error, CannotPay):
+                self.paused[agent] = (time.monotonic() + PAUSE, self.last_error)
             raise LLMError(self.last_error) from error
         finally:
             stats["seconds"] += time.monotonic() - started
 
-    async def _chat(self, stats, model, units, system, user, max_tokens, temperature, timeout):
+    async def _chat(self, stats, model, units, system, user, max_tokens, temperature, timeout, think):
         payload = {
             "model": model, "max_tokens": max_tokens, "temperature": temperature,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
+        if not think and config.LLM_PROVIDER == "OpenRouter":  # models that cannot reason ignore it
+            payload["reasoning"] = {"enabled": False}
         attempt = 0
         while attempt < 4:
             held = await self.budget.acquire(units)
             try:
-                reply = await self.client.post("chat/completions", json=payload, timeout=timeout)
+                reply = await self._post(payload, timeout)
             finally:
                 self.budget.release(held)
             status, detail = reply.status_code, reply.text[:200]
-            if status == 402 and "in_flight" in reply.text:
-                # OpenRouter reserves the highest possible price of each running call. With little credit left
-                # it refuses the next one until those are done, so wait for as long as the caller allows.
-                await asyncio.sleep(2)
+            if status == 400 and "reasoning" in payload and "mandatory" in detail:
+                del payload["reasoning"]  # some models cannot answer without thinking first
                 continue
             if status == 200:
                 try:
@@ -155,10 +172,44 @@ class ModelClient:
                 except (ValueError, KeyError, TypeError, AttributeError) as problem:
                     raise LLMError(f"{config.LLM_PROVIDER} sent an answer that makes no sense: {detail}") from problem
             if status not in RETRY:
-                raise LLMError(f"{config.LLM_PROVIDER} answered {status}: {detail}")
+                problem = f"{config.LLM_PROVIDER} answered {status}: {detail}"
+                raise CannotPay(problem) if status in (401, 402) else LLMError(problem)
             await asyncio.sleep(1.5 * 2**attempt)
             attempt += 1
         raise LLMError(f"{config.LLM_PROVIDER} kept answering {status}: {detail}")
+
+    async def _post(self, payload, timeout):
+        """Sends one request, and waits its turn when the account is short of credit.
+
+        OpenRouter reserves the highest possible price of each running call. With little credit left it
+        refuses the next one until those are settled, which can take a minute. The refused calls line up,
+        oldest first, and give up after CREDIT_PATIENCE so that no incident waits for minutes.
+        """
+        def send():
+            return self.client.post("chat/completions", json=payload, timeout=timeout)
+
+        if not self.short_of_credit.locked():
+            reply = await send()
+            if not self._refused_for_now(reply):
+                return reply
+        give_up = time.monotonic() + CREDIT_PATIENCE
+        problem = f"{config.LLM_PROVIDER} has too little credit for this call. Add credits to the account."
+        try:
+            await asyncio.wait_for(self.short_of_credit.acquire(), CREDIT_PATIENCE)
+        except TimeoutError:
+            raise CannotPay(problem) from None
+        try:
+            while self._refused_for_now(reply := await send()):
+                if time.monotonic() > give_up:
+                    raise CannotPay(problem)
+                await asyncio.sleep(1)
+            return reply
+        finally:
+            self.short_of_credit.release()
+
+    @staticmethod
+    def _refused_for_now(reply):
+        return reply.status_code == 402 and "in_flight" in reply.text
 
     @staticmethod
     def _conclusion(model, text, finish_reason):

@@ -85,7 +85,7 @@ class Honeypot:
                 '"address": ""}]}. Use only invented street addresses.')
         try:
             answer = parse_json(await self.llm.chat("honeypot", config.DECOY_MODEL, config.SENTINEL_UNITS, system, user,
-                                                    max_tokens=3500, temperature=0.9, timeout=120))
+                                                    max_tokens=3500, temperature=0.9, timeout=120, think=False))
             people, rng = [], random.Random()
             for index, item in enumerate(answer.get("people", [])):
                 first, last = (re.sub(r"[^a-z]", "", str(item[key]).lower()) for key in ("first", "last"))
@@ -180,7 +180,7 @@ class Honeypot:
                     f"If the content holds credentials, use exactly this password: {password} and this API key: {secret}")
             try:
                 answer = parse_json(await self.llm.chat("honeypot", config.DECOY_MODEL, config.SENTINEL_UNITS, system, user,
-                                                        max_tokens=1200, temperature=0.7, timeout=8))
+                                                        max_tokens=1200, temperature=0.7, timeout=8, think=False))
                 if isinstance(answer.get("body"), str) and answer["body"].strip():
                     page = {"status": 200, "body": answer["body"][:20_000], "engine": config.DECOY_MODEL,
                             "content_type": answer.get("content_type") if answer.get("content_type") in CONTENT_TYPES else "text/plain"}
