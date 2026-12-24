@@ -71,7 +71,7 @@ class Brain:
             self._alert(event)
         elif event["score"] >= config.REVIEW_AT:
             self._spawn(self._triage(event))
-        elif self.llm.enabled and event["route"] == "app":
+        elif self.llm.enabled and not config.LLM_FREE and event["route"] == "app":  # free calls are too few for patrols
             self.clean_seen += 1
             if self.clean_seen % PATROL_EVERY == 0:
                 self._spawn(self._triage(event))
@@ -95,7 +95,11 @@ class Brain:
         kind, request = top["attack_type"], event["request"]
         route = self.route_of(request) if kind not in ("recon", "honeytoken") else "any page"
         actor = {"ip": event["ip"], "client": event["client"], "session": event["session"]}
+        # What only a model finds suspicious is kept apart until it is proven, so that no honest visitor
+        # ends up in the same incident as an attacker.
+        model_only = engine != "rules" and event["route"] != "decoy"
         known = next((item for item in self.store.incidents.values() if item["attack_type"] == kind and item["route"] == route
+                      and item.get("model_only", False) == model_only
                       and item["method"] == request["method"] and item["status"] != "dismissed"), None)
         if known:
             self._attach(known, event, actor)
@@ -105,7 +109,7 @@ class Brain:
             attack_type=kind, title=NAMES.get(kind, kind), method=request["method"], route=route, path=request["path"], score=event["score"],
             status="investigating", certain=certain, actors=[actor], count=1, signals=event["signals"][:4], requests=self._evidence(kind, event),
             injection={"where": top["where"], "name": top["name"]} if top["where"] in ("query", "json") else None,
-            shape=self.shape_of(event), verdict=None, patch=None, memory_hits=0,
+            shape=self.shape_of(event), verdict=None, patch=None, memory_hits=0, model_only=model_only,
         )
         self.store.save(incident, f"{top['reason']} from {event['ip']}, risk score {event['score']}", f"Sentinel ({engine})")
         if top["where"] in ("query", "json") and certain:
@@ -124,7 +128,7 @@ class Brain:
         note = None
         if not any(item["ip"] == actor["ip"] and item["client"] == actor["client"] for item in incident["actors"]):
             incident["actors"].append(actor)
-            note = f"Same attack from {event['ip']}"
+            note = f"Same {'request' if incident.get('model_only') else 'attack'} from {event['ip']}"
             if event["memory"]:
                 incident["memory_hits"] += 1
                 note += f", recognised by immune memory ({event['memory']['match']} match) without any model"
@@ -190,6 +194,14 @@ class Brain:
                 incident["status"] = "watching"
                 self.store.save(incident, "Not enough evidence to act. The visitor is still on the real site.", "Investigator")
                 return
+            if incident.get("model_only"):
+                if not await self._proven(incident):
+                    incident["status"] = "watching"
+                    self.store.save(incident, "Only the AI finds this suspicious, and replaying it in the sandbox did no harm. "
+                                              "The visitor stays on the real site.", "Sandbox")
+                    return
+                incident["model_only"] = False
+                self.store.save(incident, "Replaying the request in the sandbox did real damage", "Sandbox")
             for actor in incident["actors"]:
                 self.gateway.quarantine.add(actor["ip"], actor["client"], actor["session"])
                 self.gateway.honeypot.expect(actor["ip"], incident["path"], incident["attack_type"])
@@ -200,6 +212,20 @@ class Brain:
             if incident["status"] == "patching":
                 self._spawn(self._operate(incident), incident)
         reports.export(incident)
+
+    async def _proven(self, incident):
+        """A model can be wrong or be fooled, so its word alone never moves a visitor. Real damage in the sandbox does.
+
+        Only attacks carried by the request itself can be proven this way. Reading an order is harmless or not
+        depending on who asks, which a replay cannot tell.
+        """
+        plan = self.plan(incident, self.live.source) if incident["attack_type"] in ("sqli", "xss") else None
+        if plan is None:
+            return False
+        try:
+            return bool((await sandbox.reproduce(self.live.source, plan["case"])).get("proven"))
+        except sandbox.SandboxUnavailable:
+            return False
 
     # --- surgery ---------------------------------------------------------------------------
     def plan(self, incident, code):

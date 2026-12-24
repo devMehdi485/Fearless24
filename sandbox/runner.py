@@ -124,7 +124,21 @@ class Launcher:
             os.chdir(folder)
             sys.path.insert(0, folder)
             os.environ["NOVASHOP_DB"] = database
-            uvicorn.run("app:app", host="127.0.0.1", port=port, log_level="critical")
+            crash = Path(folder) / "crash.txt"
+            try:
+                from app import app as shop
+            except Exception as error:
+                crash.write_text(f"{type(error).__name__}: {error}", encoding="utf-8")
+                os._exit(1)
+
+            async def reporting(scope, receive, send):
+                try:
+                    await shop(scope, receive, send)
+                except Exception as error:
+                    crash.write_text(f"{type(error).__name__}: {error}", encoding="utf-8")
+                    raise
+
+            uvicorn.run(reporting, host="127.0.0.1", port=port, log_level="critical")
             os._exit(0)
 
 
@@ -143,10 +157,24 @@ class AppUnderTest:
             verify=False,  # plain HTTP inside the container; skips loading certificates that are never used
             event_hooks={"response": [self._remember]},
         )
-        self.last_answer = "none"
+        self.last_answer, self.failed = "none", False
 
     def _remember(self, reply):
         self.last_answer = f"HTTP {reply.status_code} to {reply.request.method} {reply.request.url.path}"
+        self.failed = reply.status_code >= 500
+
+    def explain(self):
+        """The last answer, with the error behind it when the app crashed."""
+        if not self.failed:
+            return self.last_answer
+        time.sleep(0.05)  # the app writes the error down just after it answers
+        return f"{self.last_answer}, {self.crash() or 'unknown error'}"
+
+    def crash(self):
+        try:
+            return (self.dir / "crash.txt").read_text(encoding="utf-8")[:200]
+        except OSError:
+            return ""
 
     def __enter__(self):
         deadline = time.monotonic() + 20
@@ -159,7 +187,7 @@ class AppUnderTest:
             except httpx.TransportError:
                 time.sleep(0.05)
         self.__exit__()
-        raise RuntimeError("the app did not start")
+        raise RuntimeError(f"the app did not start: {self.crash() or 'no error was shown'}")
 
     def __exit__(self, *_):
         self.client.close()
@@ -229,7 +257,7 @@ def try_brute_force(app, request, username):
         body = {**(request.get("json") or {}), "username": username, "password": f"guess-{guess}"}
         codes.append(app.client.post(request["path"], json=body).status_code)
     if any(code >= 500 for code in codes):
-        return "the sign-in crashed (HTTP 500) instead of refusing the guesses"
+        return f"the sign-in crashed instead of refusing the guesses (HTTP 500, {app.crash()})"
     return None if any(code in (403, 423, 429) for code in codes) else "25 password guesses in a row were accepted"
 
 
@@ -271,6 +299,19 @@ def run_attack(source, case, seed_module, workdir):
         return attack(app, case, secrets)
 
 
+def payload_did_it(source, case, captured, seed_module, workdir):
+    """Did the text in the captured request do real harm?
+
+    A name like O'Neill breaks careless SQL too, so an error is no proof. Neither is damage that the same
+    request does with a harmless value: then the value was not the weapon.
+    """
+    injection = case.get("injection")
+    if not captured or "HTTP 500" in captured or not injection:
+        return False
+    harmless = {**case, "requests": [with_value(request, injection, "x") for request in case["requests"]]}
+    return not run_attack(source, harmless, seed_module, workdir)[0]
+
+
 def run_checks(source, checks, seed_module, workdir):
     failures = {}
     with AppUnderTest(source, seed_module, workdir) as app:
@@ -280,7 +321,7 @@ def run_checks(source, checks, seed_module, workdir):
             except Exception as error:
                 # The Surgeon learns from this text, so say which expectation failed and what the app answered.
                 why = str(error) or traceback.extract_tb(error.__traceback__)[-1].line or type(error).__name__
-                failures[check.__name__] = f"{why[:200]} (last answer: {app.last_answer})"
+                failures[check.__name__] = f"{why[:200]} (last answer: {app.explain()})"
     return failures
 
 
@@ -297,7 +338,8 @@ def judge(job):
     if job.get("patched") is None:  # only asked whether the attack works at all
         captured, variants = run_attack(job["original"], case, *args)
         damage = captured or next(filter(None, variants), None)
-        return {"passed": False, "reproduced": bool(damage), "reason": damage or "the attack had no effect", "steps": []}
+        return {"passed": False, "reproduced": bool(damage), "reason": damage or "the attack had no effect", "steps": [],
+                "proven": payload_did_it(job["original"], case, captured, *args)}
     with ThreadPoolExecutor(max_workers=6) as pool:
         before = pool.submit(run_attack, job["original"], case, *args)
         checks_before = pool.submit(run_checks, job["original"], normal_behaviour.CHECKS, *args)

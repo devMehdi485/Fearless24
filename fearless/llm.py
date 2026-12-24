@@ -103,6 +103,7 @@ class ModelClient:
         self.stats = defaultdict(lambda: {"calls": 0, "errors": 0, "tokens": 0, "seconds": 0.0, "cost": 0.0})
         self.last_error = ""
         self.short_of_credit = asyncio.Lock()
+        self.sent = deque()  # when the calls of the last minute went out
         self.paused = {}  # agent -> (until when, why); a big call may be refused while small ones still fit
         self.client = httpx.AsyncClient(
             base_url=config.LLM_BASE_URL.rstrip("/") + "/", transport=transport,
@@ -154,6 +155,8 @@ class ModelClient:
             finally:
                 self.budget.release(held)
             status, detail = reply.status_code, reply.text[:200]
+            if status == 429 and "per-day" in reply.text:
+                raise CannotPay(f"The free calls {config.LLM_PROVIDER} allows per day are used up")
             if status == 400 and "reasoning" in payload and "mandatory" in detail:
                 del payload["reasoning"]  # some models cannot answer without thinking first
                 continue
@@ -185,8 +188,9 @@ class ModelClient:
         refuses the next one until those are settled, which can take a minute. The refused calls line up,
         oldest first, and give up after CREDIT_PATIENCE so that no incident waits for minutes.
         """
-        def send():
-            return self.client.post("chat/completions", json=payload, timeout=timeout)
+        async def send():
+            await self._pace()
+            return await self.client.post("chat/completions", json=payload, timeout=timeout)
 
         if not self.short_of_credit.locked():
             reply = await send()
@@ -206,6 +210,17 @@ class ModelClient:
             return reply
         finally:
             self.short_of_credit.release()
+
+    async def _pace(self):
+        """Spreads the calls out, so that a limit per minute is respected instead of run into."""
+        while config.LLM_PER_MINUTE:
+            now = time.monotonic()
+            while self.sent and self.sent[0] <= now - 60:
+                self.sent.popleft()
+            if len(self.sent) < config.LLM_PER_MINUTE:
+                self.sent.append(now)
+                return
+            await asyncio.sleep(self.sent[0] + 60 - now)
 
     @staticmethod
     def _refused_for_now(reply):

@@ -35,7 +35,7 @@ else:
     LLM_PROVIDER, LLM_API_KEY = "OpenRouter", OPENROUTER_API_KEY
     LLM_BASE_URL = os.environ.get("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
     LLM_UNITS = _int("OPENROUTER_PARALLEL", 8)  # calls at the same time; every model counts as one
-    _models = (("nvidia/nemotron-3-ultra-550b-a55b", 1),) * 3  # quick without reasoning, thorough with it
+    _models = (("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", 1),) * 3  # costs nothing
 SENTINEL_MODEL = os.environ.get("SENTINEL_MODEL") or _models[0][0]
 SENTINEL_UNITS = _int("SENTINEL_UNITS", _models[0][1])
 INVESTIGATOR_MODEL = os.environ.get("INVESTIGATOR_MODEL") or _models[1][0]
@@ -43,6 +43,10 @@ INVESTIGATOR_UNITS = _int("INVESTIGATOR_UNITS", _models[1][1])
 SURGEON_MODEL = os.environ.get("SURGEON_MODEL") or _models[2][0]
 SURGEON_UNITS = _int("SURGEON_UNITS", _models[2][1])
 DECOY_MODEL = os.environ.get("DECOY_MODEL") or SENTINEL_MODEL
+SURGEON_THINKS = _int("SURGEON_THINKS", 1)  # small models patch better when they reason first; big ones do not need to
+# OpenRouter allows 20 calls a minute to free models, and 50 a day (1000 once 10 credits were bought).
+LLM_FREE = LLM_PROVIDER == "OpenRouter" and any(name.endswith(":free") for name in (SENTINEL_MODEL, INVESTIGATOR_MODEL, SURGEON_MODEL))
+LLM_PER_MINUTE = _int("LLM_PER_MINUTE", 18 if LLM_FREE else 0)  # 0 means no limit
 
 REDIS_URL = os.environ.get("REDIS_URL", "").strip()
 QDRANT_URL = os.environ.get("QDRANT_URL", "").strip()

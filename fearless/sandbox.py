@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import json
 import secrets
+import weakref
 
 from .config import ROOT
 
@@ -20,8 +21,15 @@ LIMITS = [
     "--security-opt", "no-new-privileges",
 ]
 
-_slots = asyncio.Semaphore(2)
-_build = asyncio.Lock()
+_locks = weakref.WeakKeyDictionary()
+
+
+def _lock(name):
+    """The locks of the running event loop, because asyncio locks cannot be shared between loops."""
+    locks = _locks.setdefault(asyncio.get_running_loop(), {})
+    if not locks:
+        locks.update(slots=asyncio.Semaphore(2), build=asyncio.Lock())
+    return locks[name]
 
 
 class SandboxUnavailable(Exception):
@@ -54,7 +62,7 @@ async def _docker(*args, stdin=None, timeout=30):
 
 async def prepare():
     """Builds the image if it is missing. Returns its tag."""
-    async with _build:
+    async with _lock("build"):
         tag = image_tag()
         code, _, err = await _docker("image", "inspect", tag)
         if code == 0:
@@ -80,7 +88,7 @@ async def verify(original, patched, case, regressions=()):
         "nonce": nonce, "original": original, "patched": patched, "case": case, "regressions": list(regressions),
         "files": {item: (TARGET_DIR / item).read_text(encoding="utf-8") for item in ("seed.py", "normal_behaviour.py")},
     }
-    async with _slots:
+    async with _lock("slots"):
         try:
             code, out, err = await _docker("run", "--name", name, *LIMITS, tag, stdin=json.dumps(job).encode(), timeout=TIMEOUT)
         except SandboxUnavailable:

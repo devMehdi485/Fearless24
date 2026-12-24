@@ -27,7 +27,7 @@ Everything works without accounts. To use the full set of services, copy `.env.e
 
 | Setting | Without it | With it |
 |---|---|---|
-| `OPENROUTER_API_KEY` | Agents use rules and codemods | Agents use NVIDIA Nemotron 3 Ultra on OpenRouter |
+| `OPENROUTER_API_KEY` | Agents use rules and codemods | Agents use NVIDIA Nemotron 3 Nano on OpenRouter, free up to 50 calls a day |
 | `FEATHERLESS_API_KEY` | | The same on Featherless AI, if there is no OpenRouter key |
 | `REDIS_URL` | In-process queue | Redis Streams (`docker compose up -d`) |
 | `QDRANT_URL` | Qdrant embedded in the program | Qdrant server (`docker compose up -d`) |
@@ -61,6 +61,7 @@ visitor ──> Gateway ──────────────> real shop
 - **A copy of the traffic cannot block anything.** That is why the quick checks sit in the request path and only the models run beside it.
 - **Similarity alone never blocks.** An exact match of a payload's shape does; a merely similar one needs a signature as well.
 - **The agents read text written by attackers.** So a model can raise a risk score but not lower it, cannot dismiss conclusive evidence, and its code must pass an allow-list, the sandbox and a human.
+- **A model's word alone moves nobody.** When only the AI finds a request suspicious, the sandbox replays it. The visitor is moved to the decoy only if that text does real damage; otherwise the incident stays under watch for a human.
 - **No Docker, no patch.** AI-written code never runs untested on the host.
 
 ## Demo script (about 3 minutes)
@@ -81,7 +82,7 @@ visitor ──> Gateway ──────────────> real shop
 .venv\Scripts\python -m pytest
 ```
 
-`tests/test_end_to_end.py` starts the real program, attacks it, approves every patch and checks that the holes are closed and the shop still works. The Redis and Qdrant tests are skipped unless those services are running.
+`tests/test_end_to_end.py` starts the real program, attacks it, approves every patch and checks that the holes are closed and the shop still works. `tests/test_paranoid_model.py` does the same with a model that accuses everybody, and checks that no honest visitor is moved. The Redis and Qdrant tests are skipped unless those services are running.
 
 ## Limits
 

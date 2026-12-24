@@ -96,3 +96,39 @@ def test_two_fixes_in_one_function_coexist(verdicts):
 
 def test_a_patch_that_reopens_an_older_hole_is_refused(verdicts):
     assert "earlier fixes" in verdicts["reopened"]["reason"], verdicts["reopened"]
+
+
+def test_a_crash_is_reported_with_its_cause():
+    """The Surgeon can only correct an error it is shown."""
+    handler = source.handler_named(APP, "customers").source
+    broken = source.splice(APP, "customers", "", "", handler.replace("dict(row)", "dict(row).missing"))
+    verdict = asyncio.run(sandbox.verify(APP, broken, CASES["exfiltration"][1]))
+    assert not verdict["passed"] and "AttributeError: 'dict' object has no attribute 'missing'" in verdict["reason"]
+
+
+def test_only_a_harmful_payload_counts_as_proof():
+    def case(kind, method, path, where, name, value, authenticated=False):
+        parts = {where: {"username": "admin", "password": "x", name: value} if path == "/api/login" else {name: value}}
+        return {"attack_type": kind, "injection": {"where": where, "name": name}, "requests": [request(method, path, authenticated, **parts)]}
+
+    own_order = {"attack_type": "sqli", "injection": None, "requests": [request("GET", "/api/orders/1", authenticated=True)]}
+    expected = [
+        (case("sqli", "POST", "/api/login", "json", "username", "admin' or username glob 'admin"), True),
+        (case("xss", "GET", "/search", "query", "q", "<script>alert(1)</script>"), True),
+        (case("sqli", "GET", "/api/products", "query", "search", "O'Neill"), False),  # breaks the SQL, harms nobody
+        (case("xss", "GET", "/search", "query", "q", "5 > 4 & <3"), False),
+        (own_order, False),  # private for others, not for the customer who asks
+        ({**own_order, "injection": {"where": "query", "name": "ref"}, "requests": [{**own_order["requests"][0], "query": {"ref": "mail"}}]}, False),
+    ]
+
+    async def run():
+        return await asyncio.gather(*[sandbox.reproduce(APP, item) for item, _ in expected])
+
+    assert [verdict["proven"] for verdict in asyncio.run(run())] == [proven for _, proven in expected]
+
+
+def test_the_sandbox_works_from_a_second_event_loop():
+    async def crowd():
+        return await asyncio.gather(*[sandbox.reproduce(APP, CASES["sqli-login"][1]) for _ in range(4)])
+
+    assert all(verdict["proven"] for _ in range(2) for verdict in asyncio.run(crowd()))

@@ -35,6 +35,8 @@ SIGNATURES = [
     ("sqli", 90, "database delay function", r"\b(?:sleep|benchmark|pg_sleep|randomblob)\s*\(\s*\d"),
     ("sqli", 88, "quote followed by a SQL comment", r"['\"]\s*\)*\s*(?:--|#|/\*)"),
     ("sqli", 86, "database schema table", r"\b(?:information_schema|sqlite_master|pg_catalog)\b"),
+    # Weak on purpose: people write 'red' or blue in white. It only asks the Sentinel to look.
+    ("sqli", 35, "SQL condition after a quote", r"['\"]\s*\)*\s*(?:or|and)\s+\w+\s+(?:glob|in|between|regexp|match|not|or|and)\b"),
     ("sqli", 50, "SELECT ... FROM", r"\bselect\b.{1,80}\bfrom\b"),
     ("xss", 95, "script tag", r"<\s*/?\s*script\b"),
     ("xss", 92, "event handler in markup", r"<[^>]*[\s/'\"]on[a-z]{3,20}\s*="),

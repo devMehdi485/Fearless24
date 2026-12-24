@@ -174,6 +174,35 @@ def test_a_flood_does_not_queue_for_an_account_that_cannot_pay(model, monkeypatc
     assert asyncio.run(run(model(broke, "fine"))) == (1, "fine")
 
 
+def test_free_models_are_called_within_their_limits(model, monkeypatch):
+    clock, sent = [1000.0], []
+    monkeypatch.setattr(config, "LLM_PER_MINUTE", 18)
+    monkeypatch.setattr("fearless.llm.time.monotonic", lambda: clock[0])
+
+    async def sleep(seconds):
+        clock[0] += max(seconds, 0.01)
+
+    async def run():
+        llm = model("fine")
+        monkeypatch.setattr("fearless.llm.asyncio.sleep", sleep)
+        for _ in range(50):
+            await llm._pace()
+            sent.append(clock[0])
+
+    asyncio.run(run())
+    assert max(sum(start <= at < start + 60 for at in sent) for start in sent) == 18 and sent[-1] - sent[0] < 125
+    monkeypatch.undo()
+
+
+def test_the_daily_limit_of_free_models_ends_the_calls(model):
+    used_up = httpx.Response(429, json={"error": {"code": 429, "message": "Rate limit exceeded: free-models-per-day"}})
+    llm = model(used_up)
+    for _ in range(5):
+        with pytest.raises(LLMError, match="used up"):
+            asyncio.run(llm.chat("t", "m", 1, "s", "u"))
+    assert len(llm.requests) == 1
+
+
 def test_a_caller_that_gives_up_leaves_the_budget_intact():
     async def run():
         budget = UnitBudget(1)
@@ -202,10 +231,10 @@ def test_quick_agents_skip_the_reasoning(model, monkeypatch):
 
 
 @pytest.mark.parametrize("openrouter, featherless, provider, investigator", [
-    ("a", "", "OpenRouter", "nvidia/nemotron-3-ultra-550b-a55b"),
+    ("a", "", "OpenRouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
     ("", "b", "Featherless", "deepseek-ai/DeepSeek-R1-0528"),
-    ("a", "b", "OpenRouter", "nvidia/nemotron-3-ultra-550b-a55b"),
-    ("", "", "OpenRouter", "nvidia/nemotron-3-ultra-550b-a55b"),
+    ("a", "b", "OpenRouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
+    ("", "", "OpenRouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
 ])
 def test_the_key_decides_the_provider(monkeypatch, openrouter, featherless, provider, investigator):
     for name in ("OPENROUTER_BASE_URL", "FEATHERLESS_BASE_URL", "INVESTIGATOR_MODEL"):

@@ -41,6 +41,11 @@ def test_honest_text_is_never_trapped(value):
     assert max(scores, default=0) < 60, inspect(get(search=value))
 
 
+@pytest.mark.parametrize("value", ["admin' or username glob 'admin", "admin' or null or '", "the 'red' or blue in white"])
+def test_what_the_rules_cannot_decide_goes_to_the_sentinel(value):
+    assert REVIEW_AT <= max(signal.score for signal in inspect(get(search=value))) < 60
+
+
 def test_plain_search_needs_no_model():
     assert max([s.score for s in inspect(get(search="lamp"))], default=0) < REVIEW_AT
 

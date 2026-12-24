@@ -19,18 +19,19 @@ HEADERS = {"x-fearless24": "console"}
 
 
 class Running:
-    def __init__(self, folder):
-        env = {**os.environ, "GATEWAY_PORT": str(GATEWAY), "CONSOLE_PORT": str(CONSOLE), "FEARLESS_DATA": str(folder / "data"),
+    def __init__(self, folder, gateway=GATEWAY, console=CONSOLE, **settings):
+        env = {**os.environ, "GATEWAY_PORT": str(gateway), "CONSOLE_PORT": str(console), "FEARLESS_DATA": str(folder / "data"),
                "FEARLESS_EXPORTS": str(folder / "exports"), "PYTHONIOENCODING": "utf-8"}
         # A space counts as set, so a developer's own .env cannot leak keys or services into the test.
         env.update(dict.fromkeys(("OPENROUTER_API_KEY", "FEATHERLESS_API_KEY", "REDIS_URL", "QDRANT_URL", "GITHUB_TOKEN", "GITHUB_REPO", "ADAPTION_API_KEY"), " "))
         if os.environ.get("TEST_WITH_SERVICES"):  # the same story over Redis Streams and a Qdrant server
             env.update(REDIS_URL="redis://127.0.0.1:6379/9", QDRANT_URL="http://127.0.0.1:6333")
+        env.update(settings)
         self.folder = folder
         self.output = (folder / "output.txt").open("w", encoding="utf-8")
         self.process = subprocess.Popen([sys.executable, "run.py"], cwd=ROOT, env=env, stdout=self.output, stderr=subprocess.STDOUT)
-        self.console = httpx.Client(base_url=f"http://127.0.0.1:{CONSOLE}", headers=HEADERS, timeout=60, trust_env=False)
-        self.shop = httpx.Client(base_url=f"http://127.0.0.1:{GATEWAY}", timeout=30, trust_env=False,
+        self.console = httpx.Client(base_url=f"http://127.0.0.1:{console}", headers=HEADERS, timeout=60, trust_env=False)
+        self.shop = httpx.Client(base_url=f"http://127.0.0.1:{gateway}", timeout=30, trust_env=False,
                                  headers={"x-forwarded-for": "192.0.2.200", "user-agent": "Mozilla/5.0 Checker"})
 
     def state(self):

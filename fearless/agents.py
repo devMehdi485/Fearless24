@@ -109,7 +109,7 @@ class Investigator:
         )
         try:
             answer = parse_json(await self.llm.chat("investigator", config.INVESTIGATOR_MODEL, config.INVESTIGATOR_UNITS,
-                                                    self.SYSTEM, user, max_tokens=2500, timeout=180))
+                                                    self.SYSTEM, user, max_tokens=5000, timeout=180))
         except LLMError as error:
             log.info("Investigator falls back to rules: %s", error)
             return {**fallback, "note": f"The model was not available: {error}"}
@@ -182,7 +182,7 @@ class Surgeon:
             value = match.group(1).strip("\n") if match else ""
             parts[name] = re.sub(r"^```\w*\n?|\n?```\s*$", "", value.strip()) if "```" in value else value.strip()
         if not parts["function"]:
-            raise source.PatchRejected("the answer held no function")
+            raise source.PatchRejected("the answer held no complete <function>...</function> section")
         return parts
 
     async def _ask(self, code, handler, incident, damage, refusals):
@@ -196,8 +196,8 @@ class Surgeon:
         if refusals:
             user += "\nEarlier attempts were refused. Avoid repeating them:\n" + "\n".join(f"- {reason}" for reason in refusals)
         return self.parse(await self.llm.chat("surgeon", config.SURGEON_MODEL, config.SURGEON_UNITS, self.SYSTEM, user,
-                                              max_tokens=2000, temperature=0.1 + 0.2 * len(refusals), timeout=120,
-                                              think=False))
+                                              max_tokens=5000 if config.SURGEON_THINKS else 2000, timeout=120,
+                                              temperature=0.1 + 0.2 * len(refusals), think=bool(config.SURGEON_THINKS)))
 
     async def operate(self, code, incident, plan, regressions, progress):
         """Returns {"status": "ready" | "not_vulnerable" | "failed" | "unverified", ...}."""
