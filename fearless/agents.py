@@ -109,7 +109,7 @@ class Investigator:
         )
         try:
             answer = parse_json(await self.llm.chat("investigator", config.INVESTIGATOR_MODEL, config.INVESTIGATOR_UNITS,
-                                                    self.SYSTEM, user, max_tokens=8000, timeout=180))
+                                                    self.SYSTEM, user, max_tokens=4000, timeout=180))
         except LLMError as error:
             log.info("Investigator falls back to rules: %s", error)
             return {**fallback, "note": f"The model was not available: {error}"}

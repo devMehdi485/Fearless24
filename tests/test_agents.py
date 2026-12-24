@@ -31,6 +31,8 @@ def model(monkeypatch):
             answer = script.pop(0) if len(script) > 1 else script[0]
             if isinstance(answer, dict):  # a whole reply, as the provider words it
                 return httpx.Response(200, json=answer)
+            if isinstance(answer, httpx.Response):
+                return answer
             if isinstance(answer, int):
                 return httpx.Response(answer, text="busy")
             return httpx.Response(200, json={"choices": [{"message": {"content": answer}}], "usage": {"total_tokens": 10}})
@@ -111,6 +113,8 @@ def test_problems_inside_a_200_answer(model, monkeypatch):
     host_down = {"error": {"code": 502, "message": "Provider returned error"}}
     half_way = {"choices": [{"error": {"code": 502, "message": "cut off"}, "message": {"content": "half an ans"}}]}
     assert ask(host_down, half_way, "fine") == ("fine", 3)
+    waiting = httpx.Response(402, json={"error": {"code": 402, "metadata": {"reason": "in_flight_budget_exhausted"}}})
+    assert ask(*[waiting] * 6, "fine") == ("fine", 7)  # other calls are running: wait, do not give up
     text, calls = ask({"error": {"code": 402, "message": "Insufficient credits"}})
     assert "402" in text and "Insufficient credits" in text and calls == 1
     thinking = {"choices": [{"finish_reason": "length", "message": {"content": None, "reasoning": "Let me see"}}]}
@@ -192,6 +196,22 @@ def operate(llm):
     if result["status"] == "unverified":
         pytest.skip(result["reason"])
     return result, notes
+
+
+def test_refusals_name_the_mistake():
+    """Real slips of a real model: it can only correct what the refusal points at."""
+    login, customers = (source.handler_named(APP, name).source for name in ("login", "customers"))
+    throttled = login.replace("    conn = db()\n", "    now = time.time()\n    conn = db()\n", 1)
+    with pytest.raises(source.PatchRejected, match="uses time without"):
+        source.splice(APP, "login", "", "", throttled)
+    source.splice(APP, "login", "import time", "", throttled)
+    with pytest.raises(source.PatchRejected, match="uses conn without"):  # the line slid into a comment
+        source.splice(APP, "customers", "", "", customers.replace("    conn = db()\n", "    # capped   conn = db()\n", 1))
+    with pytest.raises(source.PatchRejected, match="uses defaultdict without"):
+        source.splice(APP, "login", "", "attempts = defaultdict(int)", login)
+    with pytest.raises(source.PatchRejected, match='order": dict'):
+        source.check_policy("", "", HANDLER.rstrip() + '\n    return {"viewer": user["username], order": dict(order)}\n', HANDLER)
+    assert source.unknown_names(APP) == set()
 
 
 def test_surgeon_learns_from_refusals(model):

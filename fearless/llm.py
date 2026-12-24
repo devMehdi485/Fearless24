@@ -93,7 +93,7 @@ class ModelClient:
     def __init__(self, transport=None):
         self.enabled = bool(config.LLM_API_KEY)
         self.budget = UnitBudget(config.LLM_UNITS)
-        self.stats = defaultdict(lambda: {"calls": 0, "errors": 0, "tokens": 0, "seconds": 0.0})
+        self.stats = defaultdict(lambda: {"calls": 0, "errors": 0, "tokens": 0, "seconds": 0.0, "cost": 0.0})
         self.last_error = ""
         self.client = httpx.AsyncClient(
             base_url=config.LLM_BASE_URL.rstrip("/") + "/", transport=transport,
@@ -127,13 +127,19 @@ class ModelClient:
             "model": model, "max_tokens": max_tokens, "temperature": temperature,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
-        for attempt in range(4):
+        attempt = 0
+        while attempt < 4:
             held = await self.budget.acquire(units)
             try:
                 reply = await self.client.post("chat/completions", json=payload, timeout=timeout)
             finally:
                 self.budget.release(held)
             status, detail = reply.status_code, reply.text[:200]
+            if status == 402 and "in_flight" in reply.text:
+                # OpenRouter reserves the highest possible price of each running call. With little credit left
+                # it refuses the next one until those are done, so wait for as long as the caller allows.
+                await asyncio.sleep(2)
+                continue
             if status == 200:
                 try:
                     data = reply.json()
@@ -141,7 +147,9 @@ class ModelClient:
                     # OpenRouter reports a model host that failed inside a 200 answer.
                     error = data.get("error") or choice.get("error")
                     if not error:
-                        stats["tokens"] += (data.get("usage") or {}).get("total_tokens", 0)
+                        usage = data.get("usage") or {}
+                        stats["tokens"] += usage.get("total_tokens") or 0
+                        stats["cost"] += usage.get("cost") or 0  # in dollars, only OpenRouter reports it
                         return self._conclusion(model, choice["message"].get("content") or "", choice.get("finish_reason"))
                     status, detail = error.get("code"), str(error.get("message"))[:200]
                 except (ValueError, KeyError, TypeError, AttributeError) as problem:
@@ -149,6 +157,7 @@ class ModelClient:
             if status not in RETRY:
                 raise LLMError(f"{config.LLM_PROVIDER} answered {status}: {detail}")
             await asyncio.sleep(1.5 * 2**attempt)
+            attempt += 1
         raise LLMError(f"{config.LLM_PROVIDER} kept answering {status}: {detail}")
 
     @staticmethod

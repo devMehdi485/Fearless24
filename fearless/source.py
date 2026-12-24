@@ -5,8 +5,10 @@ this module finds the vulnerable handler, checks the proposal against a strict
 policy, splices it in and produces the diff.
 """
 import ast
+import builtins
 import difflib
 import re
+import symtable
 from dataclasses import dataclass
 
 ALLOWED_IMPORTS = {
@@ -85,7 +87,7 @@ def check_policy(imports, helpers, function, original):
         tree = ast.parse("\n".join([imports, helpers, function]))
         new = ast.parse(function).body
     except SyntaxError as error:
-        raise PatchRejected(f"not valid Python: {error}") from error
+        raise PatchRejected(f"not valid Python: {error.msg}, in this line: {(error.text or '').strip()[:200]}") from error
     old = ast.parse(original).body[0]
     if len(new) != 1 or not isinstance(new[0], type(old)):
         raise PatchRejected("the function section must hold exactly one function")
@@ -117,6 +119,20 @@ def check_policy(imports, helpers, function, original):
             raise PatchRejected("the imports section may only hold imports")
 
 
+def unknown_names(source):
+    """Names the code uses without defining or importing them. Each would crash the app when it is reached."""
+    module = symtable.symtable(source, "app", "exec")
+    known = {symbol.get_name() for symbol in module.get_symbols() if symbol.is_assigned() or symbol.is_imported() or symbol.is_namespace()}
+    known |= set(dir(builtins)) | {"__file__"}
+    unknown, tables = set(), [module]
+    while tables:
+        table = tables.pop()
+        tables += table.get_children()
+        unknown |= {symbol.get_name() for symbol in table.get_symbols()
+                    if symbol.is_referenced() and (table is module or symbol.is_global()) and symbol.get_name() not in known}
+    return unknown
+
+
 def splice(source, handler_name, imports="", helpers="", function=""):
     """Returns the source with the handler replaced and its imports and helpers added."""
     handler = handler_named(source, handler_name)
@@ -132,7 +148,9 @@ def splice(source, handler_name, imports="", helpers="", function=""):
         first = next(i for i, line in enumerate(lines) if line.startswith(("import ", "from ")))
         lines[first:first] = new_imports
     result = "\n".join(lines) + "\n"
-    ast.parse(result)
+    missing = unknown_names(result) - unknown_names(source)
+    if missing:
+        raise PatchRejected(f"the code uses {', '.join(sorted(missing))} without defining or importing it")
     return result
 
 

@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from pathlib import Path
@@ -140,7 +141,12 @@ class AppUnderTest:
         self.client = httpx.Client(
             base_url=f"http://127.0.0.1:{self.port}", timeout=10, trust_env=False, limits=httpx.Limits(max_keepalive_connections=0),
             verify=False,  # plain HTTP inside the container; skips loading certificates that are never used
+            event_hooks={"response": [self._remember]},
         )
+        self.last_answer = "none"
+
+    def _remember(self, reply):
+        self.last_answer = f"HTTP {reply.status_code} to {reply.request.method} {reply.request.url.path}"
 
     def __enter__(self):
         deadline = time.monotonic() + 20
@@ -222,6 +228,8 @@ def try_brute_force(app, request, username):
     for guess in range(25):
         body = {**(request.get("json") or {}), "username": username, "password": f"guess-{guess}"}
         codes.append(app.client.post(request["path"], json=body).status_code)
+    if any(code >= 500 for code in codes):
+        return "the sign-in crashed (HTTP 500) instead of refusing the guesses"
     return None if any(code in (403, 423, 429) for code in codes) else "25 password guesses in a row were accepted"
 
 
@@ -270,7 +278,9 @@ def run_checks(source, checks, seed_module, workdir):
             try:
                 check(app.client)
             except Exception as error:
-                failures[check.__name__] = f"{type(error).__name__}: {error}"[:200]
+                # The Surgeon learns from this text, so say which expectation failed and what the app answered.
+                why = str(error) or traceback.extract_tb(error.__traceback__)[-1].line or type(error).__name__
+                failures[check.__name__] = f"{why[:200]} (last answer: {app.last_answer})"
     return failures
 
 
