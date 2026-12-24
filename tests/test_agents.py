@@ -230,20 +230,36 @@ def test_quick_agents_skip_the_reasoning(model, monkeypatch):
     assert asyncio.run(llm.chat("t", "m", 1, "s", "u", think=False)) == "fine" and "reasoning" not in llm.requests[1]
 
 
-@pytest.mark.parametrize("openrouter, featherless, provider, investigator", [
-    ("a", "", "OpenRouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
-    ("", "b", "Featherless", "deepseek-ai/DeepSeek-R1-0528"),
-    ("a", "b", "OpenRouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
-    ("", "", "OpenRouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
+def test_a2agent_has_its_own_switch_for_reasoning_and_its_own_sign_of_an_empty_account(model, monkeypatch):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "A2Agent")
+    llm = model("fast", "slow")
+    assert asyncio.run(llm.chat("t", "m", 1, "s", "u", think=False)) == "fast" and llm.requests[0]["thinking"] == {"type": "disabled"}
+    assert asyncio.run(llm.chat("t", "m", 1, "s", "u")) == "slow" and "thinking" not in llm.requests[1]
+    llm = model(httpx.Response(400, json={"error": {"message": "unknown parameter: thinking"}}), "fine")
+    assert asyncio.run(llm.chat("t", "m", 1, "s", "u", think=False)) == "fine" and "thinking" not in llm.requests[1]
+    llm = model(httpx.Response(403, json={"error": {"message": "insufficient balance"}}))
+    for _ in range(2):  # the second call is not even sent
+        with pytest.raises(LLMError, match="A2Agent answered 403"):
+            asyncio.run(llm.chat("t", "m", 1, "s", "u"))
+    assert len(llm.requests) == 1
+
+
+@pytest.mark.parametrize("a2agent, openrouter, featherless, provider, investigator", [
+    ("c", "a", "b", "A2Agent", "deepseek-v4.1-flash"),
+    ("", "a", "", "OpenRouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
+    ("", "", "b", "Featherless", "deepseek-ai/DeepSeek-R1-0528"),
+    ("", "a", "b", "OpenRouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
+    ("", "", "", "OpenRouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
 ])
-def test_the_key_decides_the_provider(monkeypatch, openrouter, featherless, provider, investigator):
-    for name in ("OPENROUTER_BASE_URL", "FEATHERLESS_BASE_URL", "INVESTIGATOR_MODEL"):
+def test_the_key_decides_the_provider(monkeypatch, a2agent, openrouter, featherless, provider, investigator):
+    for name in ("A2AGENT_BASE_URL", "OPENROUTER_BASE_URL", "FEATHERLESS_BASE_URL", "INVESTIGATOR_MODEL"):
         monkeypatch.setenv(name, "")
+    monkeypatch.setenv("A2AGENT_API_KEY", a2agent + " ")
     monkeypatch.setenv("OPENROUTER_API_KEY", openrouter + " ")  # a space counts as set, so .env stays out
     monkeypatch.setenv("FEATHERLESS_API_KEY", featherless + " ")
     fresh = runpy.run_path(config.__file__)
     assert (fresh["LLM_PROVIDER"], fresh["INVESTIGATOR_MODEL"]) == (provider, investigator)
-    assert fresh["LLM_API_KEY"] == (openrouter or featherless)
+    assert fresh["LLM_API_KEY"] == (a2agent or openrouter or featherless)
     assert provider.lower() in fresh["LLM_BASE_URL"]
 
 

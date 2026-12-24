@@ -22,11 +22,17 @@ CONSOLE_PORT = _int("CONSOLE_PORT", 9000)  # the SOC dashboard, never routed thr
 # Peers allowed to state the visitor's address in X-Forwarded-For.
 TRUSTED_PROXIES = set((os.environ.get("TRUSTED_PROXIES") or "127.0.0.1,::1").split(","))
 
-# The agents' models come from OpenRouter or Featherless AI, both OpenAI-compatible. OpenRouter wins if
-# both keys are set. Without a key the agents use rules and codemods only.
+# The agents' models come from A2Agent, OpenRouter or Featherless AI, all OpenAI-compatible. The first of
+# them that has a key is used. Without a key the agents use rules and codemods only.
+A2AGENT_API_KEY = os.environ.get("A2AGENT_API_KEY", "").strip()
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 FEATHERLESS_API_KEY = os.environ.get("FEATHERLESS_API_KEY", "").strip()
-if FEATHERLESS_API_KEY and not OPENROUTER_API_KEY:
+if A2AGENT_API_KEY:
+    LLM_PROVIDER, LLM_API_KEY = "A2Agent", A2AGENT_API_KEY
+    LLM_BASE_URL = os.environ.get("A2AGENT_BASE_URL") or "https://api.a2agent.me/v1"
+    LLM_UNITS = _int("A2AGENT_PARALLEL", 8)  # calls at the same time; every model counts as one
+    _models = ("deepseek-v4-flash", 1), ("deepseek-v4.1-flash", 1), ("deepseek-v4.1-flash", 1)
+elif FEATHERLESS_API_KEY and not OPENROUTER_API_KEY:
     LLM_PROVIDER, LLM_API_KEY = "Featherless", FEATHERLESS_API_KEY
     LLM_BASE_URL = os.environ.get("FEATHERLESS_BASE_URL") or "https://api.featherless.ai/v1"
     LLM_UNITS = _int("FEATHERLESS_UNITS", 4)  # concurrent units in the plan; big models cost several

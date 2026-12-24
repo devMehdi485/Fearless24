@@ -28,7 +28,8 @@ Everything works without accounts. To use the full set of services, copy `.env.e
 | Setting | Without it | With it |
 |---|---|---|
 | `OPENROUTER_API_KEY` | Agents use rules and codemods | Agents use NVIDIA Nemotron 3 Nano on OpenRouter, free up to 50 calls a day |
-| `FEATHERLESS_API_KEY` | | The same on Featherless AI, if there is no OpenRouter key |
+| `A2AGENT_API_KEY` | | Agents use DeepSeek on A2Agent (prepaid) instead of OpenRouter |
+| `FEATHERLESS_API_KEY` | | The same on Featherless AI, if neither of the other keys is set |
 | `REDIS_URL` | In-process queue | Redis Streams (`docker compose up -d`) |
 | `QDRANT_URL` | Qdrant embedded in the program | Qdrant server (`docker compose up -d`) |
 | `GITHUB_REPO`, `GITHUB_TOKEN` | Patch and pull request text as files | One click opens the pull request |

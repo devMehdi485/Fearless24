@@ -1,8 +1,8 @@
-"""Client for the agents' models, on OpenRouter or Featherless AI.
+"""Client for the agents' models, on A2Agent, OpenRouter or Featherless AI.
 
 Calls queue against a budget, so an attack cannot make the agents trip over their own
 rate limit. On Featherless the budget is the plan's concurrent units, and big models cost
-several per request. On OpenRouter it is simply the number of calls at the same time.
+several per request. On the others it is simply the number of calls at the same time.
 """
 import asyncio
 import json
@@ -21,6 +21,9 @@ log = logging.getLogger("fearless.llm")
 
 RETRY = (408, 429, 500, 502, 503, 504)
 CREDIT_PATIENCE = 20  # seconds to wait for credit before an agent does without the model
+# How each provider is asked for an answer without reasoning first.
+NO_THINKING = {"OpenRouter": ("reasoning", {"enabled": False}), "A2Agent": ("thinking", {"type": "disabled"})}
+NO_CREDIT = {"A2Agent": (401, 402, 403)}  # A2Agent answers 403 at zero balance; elsewhere 403 is about one request
 PAUSE = 60  # seconds an agent goes without calls once the account cannot pay or the key is refused
 
 
@@ -145,8 +148,9 @@ class ModelClient:
             "model": model, "max_tokens": max_tokens, "temperature": temperature,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
-        if not think and config.LLM_PROVIDER == "OpenRouter":  # models that cannot reason ignore it
-            payload["reasoning"] = {"enabled": False}
+        switch, off = NO_THINKING.get(config.LLM_PROVIDER, ("", None))
+        if switch and not think:
+            payload[switch] = off
         attempt = 0
         while attempt < 4:
             held = await self.budget.acquire(units)
@@ -157,8 +161,8 @@ class ModelClient:
             status, detail = reply.status_code, reply.text[:200]
             if status == 429 and "per-day" in reply.text:
                 raise CannotPay(f"The free calls {config.LLM_PROVIDER} allows per day are used up")
-            if status == 400 and "reasoning" in payload and "mandatory" in detail:
-                del payload["reasoning"]  # some models cannot answer without thinking first
+            if status == 400 and switch in payload and ("mandatory" in detail or switch in detail):
+                del payload[switch]  # some models cannot answer without thinking first
                 continue
             if status == 200:
                 try:
@@ -176,7 +180,7 @@ class ModelClient:
                     raise LLMError(f"{config.LLM_PROVIDER} sent an answer that makes no sense: {detail}") from problem
             if status not in RETRY:
                 problem = f"{config.LLM_PROVIDER} answered {status}: {detail}"
-                raise CannotPay(problem) if status in (401, 402) else LLMError(problem)
+                raise CannotPay(problem) if status in NO_CREDIT.get(config.LLM_PROVIDER, (401, 402)) else LLMError(problem)
             await asyncio.sleep(1.5 * 2**attempt)
             attempt += 1
         raise LLMError(f"{config.LLM_PROVIDER} kept answering {status}: {detail}")
