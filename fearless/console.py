@@ -49,7 +49,7 @@ def build(system):
             "bus": {"engine": system.bus.name, "backlog": system.bus.backlog, "dropped": system.bus.dropped},
             "sandbox": system.sandbox_state, "app_version": system.live.version, "running": sorted(running),
             "honeypot": {"people": system.honeypot.people_engine, "bait": len(system.honeypot.bait)},
-            "llm": {"enabled": llm.enabled, "last_error": llm.last_error, "units": llm.budget.total,
+            "llm": {"enabled": llm.enabled, "provider": config.LLM_PROVIDER, "last_error": llm.last_error, "units": llm.budget.total,
                     "in_use": llm.budget.total - llm.budget.free, "waiting": len(llm.budget.waiting), "stats": llm.stats,
                     "models": {"Sentinel": config.SENTINEL_MODEL, "Investigator": config.INVESTIGATOR_MODEL, "Surgeon": config.SURGEON_MODEL}},
             "github": bool(config.GITHUB_REPO and config.GITHUB_TOKEN), "adaption": bool(config.ADAPTION_API_KEY),

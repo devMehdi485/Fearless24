@@ -1,8 +1,8 @@
-"""Featherless AI client.
+"""Client for the agents' models, on OpenRouter or Featherless AI.
 
-Featherless plans allow a number of concurrent units, and big models cost several per
-request. The client queues calls against that budget, so an attack cannot make the
-agents trip over their own rate limit.
+Calls queue against a budget, so an attack cannot make the agents trip over their own
+rate limit. On Featherless the budget is the plan's concurrent units, and big models cost
+several per request. On OpenRouter it is simply the number of calls at the same time.
 """
 import asyncio
 import json
@@ -17,6 +17,9 @@ import httpx
 from . import config
 
 log = logging.getLogger("fearless.llm")
+
+
+RETRY = (408, 429, 500, 502, 503, 504)
 
 
 class LLMError(Exception):
@@ -86,21 +89,21 @@ def parse_json(text):
     raise LLMError("the model did not return JSON")
 
 
-class Featherless:
+class ModelClient:
     def __init__(self, transport=None):
-        self.enabled = bool(config.FEATHERLESS_API_KEY)
-        self.budget = UnitBudget(config.FEATHERLESS_UNITS)
+        self.enabled = bool(config.LLM_API_KEY)
+        self.budget = UnitBudget(config.LLM_UNITS)
         self.stats = defaultdict(lambda: {"calls": 0, "errors": 0, "tokens": 0, "seconds": 0.0})
         self.last_error = ""
         self.client = httpx.AsyncClient(
-            base_url=config.FEATHERLESS_BASE_URL.rstrip("/") + "/", transport=transport,
-            headers={"Authorization": f"Bearer {config.FEATHERLESS_API_KEY}"},
+            base_url=config.LLM_BASE_URL.rstrip("/") + "/", transport=transport,
+            headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
         )
 
     async def chat(self, agent, model, units, system, user, max_tokens=800, temperature=0.1, timeout=60):
         """One answer as text. `timeout` covers waiting for units, retries and the call itself."""
         if not self.enabled:
-            raise LLMError("no Featherless key is configured")
+            raise LLMError("no model key is configured")
         stats, started = self.stats[agent], time.monotonic()
         stats["calls"] += 1
         try:
@@ -130,19 +133,33 @@ class Featherless:
                 reply = await self.client.post("chat/completions", json=payload, timeout=timeout)
             finally:
                 self.budget.release(held)
-            if reply.status_code == 200:
-                data = reply.json()
-                stats["tokens"] += (data.get("usage") or {}).get("total_tokens", 0)
-                text = data["choices"][0]["message"].get("content") or ""
-                # Reasoning models think out loud first. Only the conclusion counts.
-                text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-                if "<think>" in text:
-                    raise LLMError(f"{model} ran out of tokens while reasoning")
-                return text.strip()
-            if reply.status_code not in (429, 500, 502, 503, 504):
-                raise LLMError(f"Featherless answered {reply.status_code}: {reply.text[:200]}")
+            status, detail = reply.status_code, reply.text[:200]
+            if status == 200:
+                try:
+                    data = reply.json()
+                    choice = (data.get("choices") or [{}])[0]
+                    # OpenRouter reports a model host that failed inside a 200 answer.
+                    error = data.get("error") or choice.get("error")
+                    if not error:
+                        stats["tokens"] += (data.get("usage") or {}).get("total_tokens", 0)
+                        return self._conclusion(model, choice["message"].get("content") or "", choice.get("finish_reason"))
+                    status, detail = error.get("code"), str(error.get("message"))[:200]
+                except (ValueError, KeyError, TypeError, AttributeError) as problem:
+                    raise LLMError(f"{config.LLM_PROVIDER} sent an answer that makes no sense: {detail}") from problem
+            if status not in RETRY:
+                raise LLMError(f"{config.LLM_PROVIDER} answered {status}: {detail}")
             await asyncio.sleep(1.5 * 2**attempt)
-        raise LLMError(f"Featherless kept answering {reply.status_code}")
+        raise LLMError(f"{config.LLM_PROVIDER} kept answering {status}: {detail}")
+
+    @staticmethod
+    def _conclusion(model, text, finish_reason):
+        """Reasoning models think first, in the text or in a separate field. Only the conclusion counts."""
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+        if "<think>" in text or (not text and finish_reason == "length"):
+            raise LLMError(f"{model} ran out of tokens while reasoning")
+        if not text:
+            raise LLMError(f"{model} sent an empty answer")
+        return text
 
     async def close(self):
         await self.client.aclose()

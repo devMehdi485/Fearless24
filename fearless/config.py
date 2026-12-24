@@ -22,16 +22,26 @@ CONSOLE_PORT = _int("CONSOLE_PORT", 9000)  # the SOC dashboard, never routed thr
 # Peers allowed to state the visitor's address in X-Forwarded-For.
 TRUSTED_PROXIES = set((os.environ.get("TRUSTED_PROXIES") or "127.0.0.1,::1").split(","))
 
-# Featherless AI (OpenAI-compatible). Without a key the agents use rules and codemods only.
+# The agents' models come from OpenRouter or Featherless AI, both OpenAI-compatible. OpenRouter wins if
+# both keys are set. Without a key the agents use rules and codemods only.
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 FEATHERLESS_API_KEY = os.environ.get("FEATHERLESS_API_KEY", "").strip()
-FEATHERLESS_BASE_URL = os.environ.get("FEATHERLESS_BASE_URL") or "https://api.featherless.ai/v1"
-FEATHERLESS_UNITS = _int("FEATHERLESS_UNITS", 4)  # concurrent units in your plan
-SENTINEL_MODEL = os.environ.get("SENTINEL_MODEL") or "Qwen/Qwen2.5-7B-Instruct"
-SENTINEL_UNITS = _int("SENTINEL_UNITS", 1)
-INVESTIGATOR_MODEL = os.environ.get("INVESTIGATOR_MODEL") or "deepseek-ai/DeepSeek-R1-0528"
-INVESTIGATOR_UNITS = _int("INVESTIGATOR_UNITS", 4)
-SURGEON_MODEL = os.environ.get("SURGEON_MODEL") or "Qwen/Qwen2.5-Coder-32B-Instruct"
-SURGEON_UNITS = _int("SURGEON_UNITS", 2)
+if FEATHERLESS_API_KEY and not OPENROUTER_API_KEY:
+    LLM_PROVIDER, LLM_API_KEY = "Featherless", FEATHERLESS_API_KEY
+    LLM_BASE_URL = os.environ.get("FEATHERLESS_BASE_URL") or "https://api.featherless.ai/v1"
+    LLM_UNITS = _int("FEATHERLESS_UNITS", 4)  # concurrent units in the plan; big models cost several
+    _models = ("Qwen/Qwen2.5-7B-Instruct", 1), ("deepseek-ai/DeepSeek-R1-0528", 4), ("Qwen/Qwen2.5-Coder-32B-Instruct", 2)
+else:
+    LLM_PROVIDER, LLM_API_KEY = "OpenRouter", OPENROUTER_API_KEY
+    LLM_BASE_URL = os.environ.get("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
+    LLM_UNITS = _int("OPENROUTER_PARALLEL", 8)  # calls at the same time; every model counts as one
+    _models = ("meta-llama/llama-3.1-8b-instruct", 1), ("deepseek/deepseek-r1-0528", 1), ("qwen/qwen-2.5-coder-32b-instruct", 1)
+SENTINEL_MODEL = os.environ.get("SENTINEL_MODEL") or _models[0][0]
+SENTINEL_UNITS = _int("SENTINEL_UNITS", _models[0][1])
+INVESTIGATOR_MODEL = os.environ.get("INVESTIGATOR_MODEL") or _models[1][0]
+INVESTIGATOR_UNITS = _int("INVESTIGATOR_UNITS", _models[1][1])
+SURGEON_MODEL = os.environ.get("SURGEON_MODEL") or _models[2][0]
+SURGEON_UNITS = _int("SURGEON_UNITS", _models[2][1])
 DECOY_MODEL = os.environ.get("DECOY_MODEL") or SENTINEL_MODEL
 
 REDIS_URL = os.environ.get("REDIS_URL", "").strip()

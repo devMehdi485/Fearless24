@@ -70,7 +70,7 @@ function renderStatus(status) {
     : [el("li", {}, "No open holes, no attacks in the last minute")]));
 
   const llm = status.llm;
-  const agents = !llm.enabled ? "rules only, no Featherless key" : llm.last_error ? "Featherless, last call failed" : `Featherless, ${llm.in_use}/${llm.units} units busy`;
+  const agents = !llm.enabled ? "rules only, no model key" : llm.last_error ? `${llm.provider}, last call failed` : `${llm.provider}, ${llm.in_use}/${llm.units} ${llm.provider === "Featherless" ? "units" : "calls"} busy`;
   $("engines").replaceChildren(...[
     ["Agents", agents], ["Events", status.bus.engine], ["Memory", `${status.memory.engine}, ${plural(status.memory.size, "attack")}`],
     ["Sandbox", status.sandbox.ready ? "Docker ready" : status.sandbox.detail], ["Shop", `version ${status.app_version}`],

@@ -11,7 +11,7 @@ from . import config, sandbox
 from .brain import Brain
 from .gateway import Gateway
 from .honeypot import Honeypot
-from .llm import Featherless
+from .llm import ModelClient
 from .memory import ImmuneMemory
 from .store import Store
 from .targets import LiveApp
@@ -34,7 +34,7 @@ class System:
         # Approved patches survive a restart. The original in target_app/ is never modified.
         deployed = config.DATA / "deployed_app.py"
         original = ORIGINAL.read_text(encoding="utf-8")
-        self.llm = llm or Featherless()
+        self.llm = llm or ModelClient()
         self.store = Store(config.DATA / "fearless.db")
         self.memory = ImmuneMemory(config.QDRANT_URL, config.DATA / "memory")
         self.bus = await event_bus.connect(config.REDIS_URL)
@@ -106,7 +106,7 @@ async def serve():
         for app, port in ((system.gateway.app, config.GATEWAY_PORT), (build(system), config.CONSOLE_PORT))
     ]
     print(f"\n  Shop, protected:  http://{config.HOST}:{config.GATEWAY_PORT}\n  SOC dashboard:    http://{config.HOST}:{config.CONSOLE_PORT}\n")
-    print("  Agents:           " + ("Featherless models" if system.llm.enabled else "rules and codemods only (no FEATHERLESS_API_KEY in .env)"))
+    print("  Agents:           " + (f"models on {config.LLM_PROVIDER}" if system.llm.enabled else "rules and codemods only (no OPENROUTER_API_KEY in .env)"))
     print(f"  Event bus:        {system.bus.name}\n  Immune memory:    {system.memory.name}\n\n  Ctrl+C stops everything.\n", flush=True)
     tasks = [asyncio.create_task(server.serve()) for server in servers]
     try:

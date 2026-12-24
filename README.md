@@ -27,7 +27,8 @@ Everything works without accounts. To use the full set of services, copy `.env.e
 
 | Setting | Without it | With it |
 |---|---|---|
-| `FEATHERLESS_API_KEY` | Agents use rules and codemods | Agents use Featherless models |
+| `OPENROUTER_API_KEY` | Agents use rules and codemods | Agents use models on OpenRouter |
+| `FEATHERLESS_API_KEY` | | The same on Featherless AI, if there is no OpenRouter key |
 | `REDIS_URL` | In-process queue | Redis Streams (`docker compose up -d`) |
 | `QDRANT_URL` | Qdrant embedded in the program | Qdrant server (`docker compose up -d`) |
 | `GITHUB_REPO`, `GITHUB_TOKEN` | Patch and pull request text as files | One click opens the pull request |
