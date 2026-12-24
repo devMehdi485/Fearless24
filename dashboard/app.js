@@ -43,7 +43,7 @@ async function call(path, method = "POST") {
   if (!reply.ok) throw new Error(data.detail || `Request failed (${reply.status})`);
   return data;
 }
-let toastTimer;
+let toastTimer, uploading = false;
 function toast(text) {
   $("toast").textContent = text;
   $("toast").hidden = false;
@@ -84,7 +84,7 @@ function renderStatus(status) {
     ? `${status.quarantined.length} address${status.quarantined.length === 1 ? "" : "es"} inside, ${number(status.honeypot.bait)} pieces of bait` : "Nobody inside";
   $("traffic-note").textContent = `Shop at 127.0.0.1:${status.gateway_port}`;
   for (const button of $("scenarios").children) button.disabled = status.running.includes(button.dataset.name);
-  $("dataset-upload").disabled = !status.adaption;
+  $("dataset-upload").disabled = uploading || !status.adaption;
   $("dataset-upload").title = status.adaption ? "" : "Set ADAPTION_API_KEY in .env first";
   renderChart(status);
 }
@@ -286,9 +286,15 @@ $("dataset-export").addEventListener("click", attempt(() => $("dataset-export"),
   const data = await call("/api/dataset/export");
   $("dataset-note").textContent = `${plural(data.examples, "example")} written to ${data.file} (${data.attacks} attacks, ${data.honest} honest).`;
 }));
-$("dataset-upload").addEventListener("click", async () => {
+$("dataset-upload").addEventListener("click", attempt(() => $("dataset-upload"), async () => {
   if (!confirm("Upload the exported dataset to your Adaption account?")) return;
-  try { const data = await call("/api/dataset/upload"); toast(`Uploaded as dataset ${data.dataset_id}`); } catch (error) { toast(error.message); }
-});
+  uploading = true;
+  $("dataset-note").textContent = "Uploading to Adaption. This can take a minute.";
+  try {
+    const data = await call("/api/dataset/upload");
+    $("dataset-note").textContent = data.rows === null ? `Uploaded to Adaption as dataset ${data.dataset_id}, which is still being read.`
+      : `Adaption read ${plural(data.rows, "example")} into dataset ${data.dataset_id}.`;
+  } catch (error) { $("dataset-note").textContent = "The upload did not work."; throw error; } finally { uploading = false; }
+}));
 addEventListener("resize", () => latest && renderChart(latest));
 connect();

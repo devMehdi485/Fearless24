@@ -8,9 +8,9 @@ Addresses, sessions and passwords are left out.
 """
 import json
 
-import httpx
-
 from . import config
+
+IMPORT_PATIENCE = 90  # seconds to wait until Adaption has read the file
 
 
 class UploadError(Exception):
@@ -28,6 +28,8 @@ def _example(event, score, kind, reason):
 def export(store, path):
     attacks, honest = {}, {}
     cleared = [request for item in store.incidents.values() if item["status"] == "dismissed" for request in item["requests"]]
+    # What a thief asked for before being caught looks ordinary, but it is no example of an honest customer.
+    caught = {actor["ip"] for item in store.incidents.values() if item["status"] not in ("dismissed", "watching") for actor in item["actors"]}
     for event in store.history:
         top = event["signals"][0] if event["signals"] else None
         if event["request"] in cleared:  # a false alarm is the most instructive honest example there is
@@ -36,7 +38,7 @@ def export(store, path):
         elif top and event["score"] >= config.INVESTIGATE_AT and top["where"] != "behaviour":
             row = _example(event, event["score"], top["attack_type"], top["reason"])
             attacks[row["prompt"]] = row
-        elif event["route"] == "app" and not top and event["status"] < 400:
+        elif event["route"] == "app" and not top and event["status"] < 400 and event["ip"] not in caught:
             row = _example(event, 0, "none", "ordinary shop request")
             honest[row["prompt"]] = row
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,21 +50,26 @@ def export(store, path):
 
 
 def upload(path):
-    """Sends the exported file to Adaption. Only runs when someone presses the button."""
+    """Sends the exported file to Adaption and waits until it was read. Only runs when someone presses the button."""
     if not config.ADAPTION_API_KEY:
         raise UploadError("Set ADAPTION_API_KEY in .env first")
     if not path.exists():
         raise UploadError("Export the dataset first")
     try:
-        from adaption import Adaption
+        from adaption import Adaption, AuthenticationError, DatasetTimeout
     except ImportError as error:
-        raise UploadError("Install the SDK first: .venv\\Scripts\\pip install adaption") from error
-    content = path.read_bytes()
+        raise UploadError("Install the SDK first: .venv\\Scripts\\pip install -r requirements.txt") from error
     try:
         client = Adaption(api_key=config.ADAPTION_API_KEY)
-        created = client.datasets.create(source={"name": "fearless24-sentinel", "file_format": "jsonl"})
-        httpx.request(created.upload_instructions.method, created.upload_instructions.url, content=content, timeout=60).raise_for_status()
-        client.datasets.upload.complete_by_id(created.dataset_id, file_size_bytes=len(content))
+        dataset_id = client.datasets.upload_file(path, name="fearless24-sentinel").dataset_id
+        try:
+            state = client.datasets.wait_for_completion(dataset_id, max_interval=4, timeout=IMPORT_PATIENCE)
+        except DatasetTimeout:
+            return {"dataset_id": dataset_id, "rows": None}  # it arrived, and Adaption is still reading it
+    except AuthenticationError as error:
+        raise UploadError("Adaption does not accept ADAPTION_API_KEY. Create a new key in its settings") from error
     except Exception as error:
         raise UploadError(f"Adaption refused the upload: {error}") from error
-    return {"dataset_id": created.dataset_id}
+    if state.status == "failed":
+        raise UploadError(f"Adaption could not read the file: {(state.error_data and state.error_data.message) or 'no reason given'}")
+    return {"dataset_id": dataset_id, "rows": state.row_count}

@@ -6,6 +6,7 @@ real model's answers are.
 import asyncio
 import json
 import runpy
+import threading
 
 import httpx
 import pytest
@@ -487,13 +488,76 @@ def test_pull_request_holds_only_this_fix(monkeypatch):
     assert github.pushed == source.splice(theirs, "products", function=GOOD) and "Our shop" in github.pushed
 
 
+@pytest.fixture
+def adaption(monkeypatch):
+    """The real Adaption SDK against a stand-in for their server, which answers as their API reference says."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Server(BaseHTTPRequestHandler):
+        def reply(self, data, status=200):
+            body = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def handle_call(self):
+            body = self.rfile.read(int(self.headers.get("content-length") or 0))
+            server.calls.append((self.command, self.path, body))
+            if self.path != "/bucket" and self.headers["authorization"] != "Bearer good-key":
+                self.reply({"message": "Unauthorized"}, 401)
+            elif self.path == "/api/v1/datasets":
+                self.reply({"dataset_id": "ds-1", "status": "pending", "upload_instructions": {"url": server.url + "/bucket", "method": "PUT", "s3_key": "k"}})
+            elif self.path == "/api/v1/datasets/ds-1/upload/complete":
+                self.reply({"dataset_id": "ds-1", "status": "pending"})
+            elif self.path == "/api/v1/datasets/ds-1/status":
+                self.reply({"dataset_id": "ds-1", **server.outcome})
+            else:
+                self.reply({}, 200 if self.path == "/bucket" else 404)
+
+        do_GET = do_POST = do_PUT = handle_call
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+    server.calls, server.outcome, server.url = [], {}, f"http://127.0.0.1:{server.server_port}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("ADAPTION_BASE_URL", server.url)
+    monkeypatch.setattr(config, "ADAPTION_API_KEY", "good-key")
+    yield server
+    server.shutdown()
+
+
+def test_an_upload_counts_only_once_adaption_has_read_the_file(adaption, monkeypatch, tmp_path):
+    file = tmp_path / "data.jsonl"
+    file.write_text('{"prompt": "a", "completion": "b"}\n', encoding="utf-8")
+    adaption.outcome = {"status": "awaiting_input", "row_count": 1}
+    assert dataset.upload(file) == {"dataset_id": "ds-1", "rows": 1}
+    assert next(body for method, path, body in adaption.calls if path == "/bucket") == file.read_bytes()
+    adaption.outcome = {"status": "failed", "error_data": {"message": "line 1 is not JSON"}}
+    with pytest.raises(dataset.UploadError, match="could not read the file: line 1 is not JSON"):
+        dataset.upload(file)
+    adaption.outcome = {"status": "running"}
+    monkeypatch.setattr(dataset, "IMPORT_PATIENCE", 0.1)
+    assert dataset.upload(file) == {"dataset_id": "ds-1", "rows": None}
+    monkeypatch.setattr(config, "ADAPTION_API_KEY", "bad-key")
+    with pytest.raises(dataset.UploadError, match="does not accept ADAPTION_API_KEY") as refused:
+        dataset.upload(file)
+    assert "bad-key" not in str(refused.value)
+
+
 def test_a_false_alarm_becomes_an_honest_example(tmp_path):
     store = FakeStore()
-    plain = {**event(0, "lamp"), "signals": [], "route": "app", "status": 200}
+    plain = {**event(0, "lamp"), "signals": [], "route": "app", "status": 200, "ip": "192.0.2.1"}
+    thief = {**event(0, "the thief looks around"), "signals": [], "route": "app", "status": 200, "ip": "203.0.113.9"}
     alarm, attack = ({**event(score, value), "route": "decoy", "status": 200} for score, value in ((70, "select one from two"), (95, "' OR 1=1--")))
-    store.history = [plain, alarm, attack]
-    store.incidents = {"INC-001": {"status": "dismissed", "requests": [alarm["request"]]}}
+    store.history = [plain, thief, alarm, attack]
+    store.incidents = {"INC-001": {"status": "dismissed", "requests": [alarm["request"]], "actors": [{"ip": "192.0.2.1"}]},
+                       "INC-002": {"status": "patched", "requests": [], "actors": [{"ip": "203.0.113.9"}]}}
     result = dataset.export(store, tmp_path / "data.jsonl")
     assert (result["attacks"], result["honest"]) == (1, 2)
     rows = [json.loads(line) for line in (tmp_path / "data.jsonl").read_text(encoding="utf-8").splitlines()]
     assert {json.loads(row["completion"])["score"] for row in rows if "select one" in row["prompt"]} == {0}
+    assert not any("the thief" in row["prompt"] for row in rows)

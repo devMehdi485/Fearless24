@@ -3,6 +3,7 @@ uvicorn>=0.34,<1
 httpx>=0.28,<1
 pydantic>=2.10,<3
 python-dotenv>=1.0,<2
+adaption>=0.21,<1
 numpy>=2.0,<3
 redis>=5.2,<8
 qdrant-client>=1.12,<2

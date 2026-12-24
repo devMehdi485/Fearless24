@@ -17,7 +17,7 @@ Last updated: 24 December 2026. Setup, design and demo script are in the [README
 | Reports, patch files and training data as files | Done, tested |
 | Redis Streams and Qdrant server | Done, tested; the live demos used the built-in versions |
 | Pull requests on GitHub | Written, never tried on a real repository |
-| Upload to Adaption | Written, never tried with a real account |
+| Upload to Adaption | Done, tested with the official SDK against a stand-in server; not yet tried with a real account |
 
 ## Live results
 
@@ -33,12 +33,12 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 ## Tests
 
-137 automated tests, all passing on 24 December 2026.
+138 automated tests, all passing on 24 December 2026.
 
 | File | Tests | What it checks |
 |---|---|---|
 | `test_detect.py` | 51 | Attacks are caught, honest text is not |
-| `test_agents.py` | 45 | Agents, model client, code policy, failures of the provider |
+| `test_agents.py` | 46 | Agents, model client, code policy, failures of the provider |
 | `test_end_to_end.py` | 20 | The real program is attacked, patched and checked again, without a model |
 | `test_sandbox.py` | 15 | Good patches pass, bad ones are refused |
 | `test_services.py` | 4 | Redis and Qdrant servers |
@@ -47,10 +47,10 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 ## Still open
 
 1. Try one pull request on a real test repository, or leave this button out of the demo.
-2. Try one Adaption upload with a real account, or leave it out too.
+2. Upload once to a real Adaption account, then let Adaption improve the examples and use the result.
 3. Run the full demo once more on the final version, then record it.
-4. Check the submission deadline on the Devpost page.
-5. Prepare the submission text and the video.
+4. Prepare the submission text and the public video (3 minutes at most).
+5. Submit on Devpost before 27 December 2026, 12:00 PM Eastern Time.
 
 ## Good to know before a demo
 
