@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fearless24 security console</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Fearless24</h1>
+      <span id="threat" class="pill">Connecting</span>
+    </div>
+    <ul id="engines" aria-label="Engines"></ul>
+  </header>
+
+  <main>
+    <section class="overview" aria-label="Overview">
+      <div class="card health">
+        <h2>Health</h2>
+        <p class="hero" id="health">–</p>
+        <div class="meter" id="meter" role="meter" aria-label="Health score" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+        <ul id="reasons"></ul>
+      </div>
+      <div class="card chart">
+        <div class="card-head">
+          <h2>Requests, last 2 minutes</h2>
+          <ul class="legend">
+            <li><i class="app"></i>Real site</li>
+            <li><i class="decoy"></i>Decoy</li>
+          </ul>
+        </div>
+        <div id="chart"></div>
+        <div id="tooltip" hidden></div>
+        <details><summary>Show as table</summary><div class="scroll short"><table id="chart-table"></table></div></details>
+      </div>
+      <dl class="tiles" id="tiles"></dl>
+    </section>
+
+    <section class="card simulate" aria-label="Attack simulation">
+      <div>
+        <h2>Attack simulation</h2>
+        <p class="quiet" id="simulation-note">Plays real exploits against the local demo shop.</p>
+      </div>
+      <div class="buttons" id="scenarios"></div>
+      <button id="reset" class="plain">Reset demo</button>
+    </section>
+
+    <section class="work">
+      <div class="card">
+        <h2>Incidents</h2>
+        <ul id="incidents" class="incidents"></ul>
+        <p id="no-incidents" class="empty">No incidents. Run an attack simulation to see one unfold.</p>
+      </div>
+      <article class="card" id="detail" aria-live="polite"><p class="empty">Select an incident to see its evidence, patch and timeline.</p></article>
+    </section>
+
+    <section class="logs">
+      <div class="card">
+        <div class="card-head"><h2>Honeypot</h2><span class="quiet" id="honeypot-note"></span></div>
+        <div class="scroll"><table id="honeypot"></table></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Live traffic</h2><span class="quiet" id="traffic-note"></span></div>
+        <div class="scroll"><table id="traffic"></table></div>
+      </div>
+    </section>
+
+    <section class="card simulate" aria-label="Training data">
+      <div>
+        <h2>Training data</h2>
+        <p class="quiet" id="dataset-note">Turns captured attacks and honest traffic into labelled examples for improving Sentinel with Adaption.</p>
+      </div>
+      <div class="buttons"><button id="dataset-export">Export dataset</button><button id="dataset-upload" class="plain">Upload to Adaption</button></div>
+    </section>
+  </main>
+  <div id="toast" role="status" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
