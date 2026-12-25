@@ -4,11 +4,12 @@ Adaption improves datasets; it does not run agents. So the loop is: attacks caug
 the honeypot and honest traffic become labelled examples, Adaption cleans and extends
 them, and a model tuned on the result can replace SENTINEL_MODEL.
 
-Addresses, sessions and passwords are left out.
+Addresses, sessions, passwords, e-mail addresses and long numbers are left out.
 """
 import json
 
 from . import config
+from .llm import without_personal_data
 
 IMPORT_PATIENCE = 90  # seconds to wait until Adaption has read the file
 
@@ -18,9 +19,10 @@ class UploadError(Exception):
 
 
 def _example(event, score, kind, reason):
-    request = {key: event["request"].get(key) for key in ("method", "path", "query", "json", "text") if event["request"].get(key)}
+    request = {key: event["request"].get(key) for key in ("method", "path", "query", "form", "json", "text") if event["request"].get(key)}
     return {
-        "prompt": "Rate the risk of this HTTP request to an online shop from 0 to 100.\n" + json.dumps(request, ensure_ascii=False),
+        "prompt": f"Rate the risk of this HTTP request to {'a website' if config.PROTECT_URL else 'an online shop'} from 0 to 100.\n"
+                  + without_personal_data(json.dumps(request, ensure_ascii=False)),
         "completion": json.dumps({"score": score, "attack_type": kind, "reason": reason}, ensure_ascii=False),
     }
 
@@ -39,7 +41,7 @@ def export(store, path):
             row = _example(event, event["score"], top["attack_type"], top["reason"])
             attacks[row["prompt"]] = row
         elif event["route"] == "app" and not top and event["status"] < 400 and event["ip"] not in caught:
-            row = _example(event, 0, "none", "ordinary shop request")
+            row = _example(event, 0, "none", "ordinary request")
             honest[row["prompt"]] = row
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as file:

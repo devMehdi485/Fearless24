@@ -44,8 +44,9 @@ def report(incident):
             lines += [f"| {_cell(step['stage'])} | {_cell(step['evidence'])} |" for step in verdict["kill_chain"]] + [""]
     lines += ["## Captured request", "", _fence(json.dumps(incident["requests"][-1], indent=2, ensure_ascii=False)), ""]
     if patch:
-        lines += ["## Patch", "", _cell(patch["explanation"]), "", f"Written by: {patch['engine']}, attempt {patch['attempts']}.", "",
-                  "| Sandbox check | Result | Detail |", "|---|---|---|"]
+        rule = patch.get("kind") == "rule"
+        lines += ["## Rule in front of the site" if rule else "## Patch", "", _cell(patch["explanation"]), "", f"Written by: {patch['engine']}, attempt {patch['attempts']}.", "",
+                  f"| {'Test' if rule else 'Sandbox check'} | Result | Detail |", "|---|---|---|"]
         lines += [f"| {_cell(step['name'])} | {'pass' if step['ok'] else 'FAIL'} | {_cell(step['detail'])} |" for step in patch["steps"]]
         lines += ["", _fence(patch["diff"]), ""]
     lines += ["## Timeline", "", "| Time | Who | What |", "|---|---|---|"]
@@ -70,12 +71,42 @@ def export(incident):
     folder.mkdir(parents=True, exist_ok=True)
     files = {"report.md": report(incident), "evidence.json": json.dumps(
         {key: incident[key] for key in ("id", "attack_type", "actors", "signals", "requests", "timeline")}, indent=2, ensure_ascii=False)}
-    if incident.get("patch"):
+    if (incident.get("patch") or {}).get("kind") == "rule":
+        files["rule.json"] = incident["patch"]["diff"] + "\n"
+    elif incident.get("patch"):
         title, body = pull_request(incident)
         files |= {"fix.patch": incident["patch"]["diff"], "pull-request.md": f"# {title}\n\n{body}\n"}
     for name, text in files.items():
         (folder / name).write_text(text, encoding="utf-8", newline="\n")
     return folder
+
+
+def summary(store, policy, days):
+    """What happened on the site in the last days, for people who do not use the console."""
+    since = time.time() - days * 86400
+    rows, incidents = store.statistics(days), [item for item in store.incidents.values() if item["opened_at"] >= since]
+    kinds = {}
+    for row in rows:
+        total = kinds.setdefault(row["attack_type"], [0, 0])
+        total[0] += row["requests"]
+        total[1] += row["stopped"]
+    fixed = sorted(item["updated_at"] - item["opened_at"] for item in incidents if item["status"] in ("patched", "shielded"))
+    count = lambda *statuses: sum(item["status"] in statuses for item in incidents)
+    lines = [
+        f"# {_cell(config.SITE_NAME)}: the last {days} days", "", f"Written on {_when(time.time())}. Mode today: {policy.mode}.", "",
+        f"- **Requests checked:** {sum(total[0] for total in kinds.values())}", f"- **Requests stopped:** {sum(total[1] for total in kinds.values())}",
+        f"- **Incidents:** {len(incidents)}, of which {count('patched', 'shielded')} fixed, {count('dismissed')} false alarms and "
+        f"{count('patch_ready', 'needs_attention', 'watching')} waiting for a person",
+    ]
+    if fixed:
+        lines.append(f"- **Time from attack to approved fix:** {max(1, round(fixed[len(fixed) // 2] / 60))} minutes in the median")
+    attacks = sorted(((kind, *total) for kind, total in kinds.items() if kind), key=lambda row: -row[1])
+    lines += ["", "## Attacks", "", *(["| Kind | Requests | Stopped |", "|---|---|---|", *(f"| {NAMES.get(kind, kind)} | {seen} | {stopped} |" for kind, seen, stopped in attacks)]
+                                      if attacks else ["No attack was seen."])]
+    if any(seen > stopped for _, seen, stopped in attacks):
+        lines += ["", "An attack that was not stopped reached the site: in observe mode, or because it was only recognised afterwards."]
+    lines += ["", "## Rules in force", "", *([f"- {rule['id']}: {_cell(rule['title'])}. Used {rule['hits']} times." for rule in policy.rules if rule["on"]] or ["None."])]
+    return "\n".join(lines) + "\n"
 
 
 class PullRequestError(Exception):

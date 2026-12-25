@@ -18,12 +18,13 @@ from .llm import LLMError, ThoughtTooLong, UNTRUSTED_NOTICE, parse_json, quote_u
 log = logging.getLogger("fearless.agents")
 
 ATTACK_TYPES = ["sqli", "xss", "idor", "brute_force", "exfiltration", "path_traversal", "command_injection", "recon",
-                "prompt_injection", "other"]
+                "prompt_injection", "nosqli", "ssrf", "xxe", "other"]
 NAMES = {
     "sqli": "SQL injection", "xss": "Cross-site scripting", "idor": "Access to other people's records (IDOR)",
     "brute_force": "Password guessing", "exfiltration": "Bulk data theft", "path_traversal": "Path traversal",
     "command_injection": "Command injection", "recon": "Probing for weak spots", "honeytoken": "Use of stolen decoy data",
-    "prompt_injection": "Manipulation of the AI agents", "other": "Suspicious request",
+    "prompt_injection": "Manipulation of the AI agents", "nosqli": "NoSQL injection", "ssrf": "Request forgery through the server",
+    "xxe": "XML entity injection", "other": "Suspicious request",
 }
 
 
@@ -38,7 +39,7 @@ class Sentinel:
     """Fast triage of requests the rules find odd but not conclusive."""
 
     SYSTEM = (
-        "You are Sentinel, the triage agent of a web security team. You rate one HTTP request to an online shop. "
+        "You are Sentinel, the triage agent of a web security team. You rate one HTTP request to a public website. "
         + UNTRUSTED_NOTICE +
         " Honest customers write apostrophes, symbols and odd sentences; only rate a request high when it would do something "
         "harmful in SQL, HTML, a shell, a file path, or to another customer's data. "

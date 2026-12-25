@@ -8,10 +8,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
-from .config import DATA, HOST
+from .config import CONSOLE_PORT, DATA, GATEWAY_PORT, HOST
 
 # The app exits when its stdin closes, so it can never outlive Fearless24.
 LAUNCH = (
@@ -68,8 +69,30 @@ class AppProcess:
             self.folder = None
 
 
+class RemoteSite:
+    """A site that runs elsewhere, in whatever language. Its code is out of reach, so it gets rules instead of patches."""
+
+    remote, source, version = True, "", 0
+
+    def __init__(self, url):
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.path or parts.query:
+            raise SystemExit("PROTECT_URL must look like http://127.0.0.1:3000 or https://origin.example.com, without a path")
+        if parts.hostname in (HOST, "localhost") and (parts.port or 80) in (GATEWAY_PORT, CONSOLE_PORT):
+            raise SystemExit("PROTECT_URL points at Fearless24 itself. It must be the address of the site behind it.")
+        self.url = url
+
+    async def start(self):
+        pass
+
+    async def stop(self):
+        pass
+
+
 class LiveApp:
     """The app visitors reach. deploy() starts the new version, switches over, then stops the old one."""
+
+    remote = False
 
     def __init__(self, source, database):
         self.database = Path(database)

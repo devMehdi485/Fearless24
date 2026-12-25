@@ -1,14 +1,16 @@
 """The SOC console: API and live feed behind the dashboard.
 
-It listens on its own port on this machine only and is not reachable through the
-gateway. Actions need a custom header, which a foreign web page cannot send.
+It listens on its own port, on this machine only unless there are accounts, and is not
+reachable through the gateway. Actions need a custom header, which a foreign web page
+cannot send. With accounts, viewers can look and admins can decide.
 """
 import asyncio
 import json
 import time
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from pydantic import BaseModel
 
 from simulator.attacks import SCENARIOS
 
@@ -16,21 +18,39 @@ from . import config, dataset, reports, sandbox
 from .brain import Conflict
 
 PAGES = config.ROOT / "dashboard"
-EXPORT_FILES = {"report.md", "fix.patch", "pull-request.md", "evidence.json"}
+EXPORT_FILES = {"report.md", "fix.patch", "pull-request.md", "rule.json", "evidence.json"}
+OPEN = {"/", "/app.js", "/style.css", "/healthz", "/api/session"}  # what somebody needs to sign in
+COOKIE = "fearless24_console"
+
+
+class SignIn(BaseModel):
+    name: str
+    password: str
+
+
+class Visitor(BaseModel):
+    visitor: str
 
 
 def build(system):
     app = FastAPI(title="Fearless24 console", docs_url=None, redoc_url=None, openapi_url=None)
-    brain, store, gateway = system.brain, system.store, system.gateway
-    running = {}
+    brain, store, gateway, policy, accounts = system.brain, system.store, system.gateway, system.policy, system.accounts
+    remote, running = system.live.remote, {}
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
         host = request.headers.get("host", "").rsplit(":", 1)[0]
-        if host not in ("127.0.0.1", "localhost"):
+        if host not in config.CONSOLE_NAMES:
             return JSONResponse({"detail": "Unknown host"}, 403)
         if request.method != "GET" and request.headers.get("x-fearless24") != "console":
             return JSONResponse({"detail": "Missing console header"}, 403)
+        user = accounts.who(request.cookies.get(COOKIE)) if accounts.needed else ("Human", "admin")
+        if request.url.path not in OPEN:
+            if user is None:
+                return JSONResponse({"detail": "Please sign in"}, 401)
+            if request.method != "GET" and user[1] != "admin":
+                return JSONResponse({"detail": "Your account may look, not decide"}, 403)
+        request.state.user = user
         response = await call_next(request)
         # Attack payloads are displayed here, so the page may run its own script file and nothing else.
         response.headers["Content-Security-Policy"] = (
@@ -49,28 +69,65 @@ def build(system):
             "bus": {"engine": system.bus.name, "backlog": system.bus.backlog, "dropped": system.bus.dropped},
             "sandbox": system.sandbox_state, "app_version": system.live.version, "running": sorted(running),
             "honeypot": {"people": system.honeypot.people_engine, "bait": len(system.honeypot.bait)},
-            "llm": {"enabled": llm.enabled, "provider": config.LLM_PROVIDER, "last_error": llm.last_error, "units": llm.budget.total,
+            "llm": {"enabled": llm.enabled, "allowed": llm.allowed, "today": llm.used, "per_day": config.LLM_PER_DAY, "provider": config.LLM_PROVIDER, "last_error": llm.last_error, "units": llm.budget.total,
                     "in_use": llm.budget.total - llm.budget.free, "waiting": len(llm.budget.waiting), "stats": llm.stats,
                     "models": {"Sentinel": config.SENTINEL_MODEL, "Investigator": config.INVESTIGATOR_MODEL, "Surgeon": config.SURGEON_MODEL}},
-            "github": bool(config.GITHUB_REPO and config.GITHUB_TOKEN), "adaption": bool(config.ADAPTION_API_KEY),
-            "gateway_port": config.GATEWAY_PORT,
+            "github": bool(config.GITHUB_REPO and config.GITHUB_TOKEN), "adaption": bool(config.ADAPTION_API_KEY) and not remote,
+            "gateway_port": config.GATEWAY_PORT, "mode": policy.mode, "problems": gateway.problems,
+            "site": {"name": config.SITE_NAME, "remote": remote, "url": config.PROTECT_URL, "up": gateway.site_up},
+            "alerts": {"on": bool(system.alerts.url), "last_error": system.alerts.last_error},
         }
+
+    @app.get("/healthz")
+    async def alive():
+        return {"ok": True}
+
+    @app.get("/api/session")
+    async def session(request: Request):
+        user = request.state.user
+        return {"needed": accounts.needed, "name": user[0] if user else "", "role": user[1] if user else ""}
+
+    @app.post("/api/session")
+    async def sign_in(request: Request, given: SignIn):
+        address = request.client.host if request.client else ""
+        if accounts.too_many(given.name, address):
+            raise HTTPException(429, "Too many attempts. Please wait a minute.")
+        right = await asyncio.to_thread(accounts.fits, given.password, accounts.stored(given.name))
+        cookie = accounts.sign_in(given.name, address, right)
+        if cookie is None:
+            raise HTTPException(401, "The name or the password is wrong")
+        reply = JSONResponse({"status": "signed in"})
+        reply.set_cookie(COOKIE, cookie, httponly=True, samesite="strict", secure=bool(config.CONSOLE_HTTPS))
+        return reply
+
+    @app.delete("/api/session")
+    async def sign_out(request: Request):
+        accounts.sign_out(request.cookies.get(COOKIE))
+        reply = JSONResponse({"status": "signed out"})
+        reply.delete_cookie(COOKIE)
+        return reply
 
     @app.get("/api/state")
     async def state():
-        return {"status": status(), "incidents": [store.public(item) for item in store.incidents.values()],
+        return {"status": status(), "rules": policy.rules, "incidents": [store.public(item) for item in store.incidents.values()],
                 "traffic": list(store.traffic)[:80], "honeypot": list(system.honeypot.log)[:80]}
 
     @app.get("/api/stream")
-    async def stream():
+    async def stream(request: Request):
+        cookie = request.cookies.get(COOKIE)
+
         async def feed():
-            queue, trapped = store.listen(), None
+            queue, trapped, ruled = store.listen(), None, ""
             try:
                 due = 0.0
                 while True:
                     if time.monotonic() >= due:
                         due = time.monotonic() + 1
+                        if accounts.needed and not accounts.who(cookie):  # signed out, removed or expired meanwhile
+                            return
                         yield f"event: status\ndata: {json.dumps(status())}\n\n"
+                        if ruled != (ruled := json.dumps(policy.rules)):
+                            yield f"event: rules\ndata: {ruled}\n\n"
                         newest = system.honeypot.log[0]["at"] if system.honeypot.log else None
                         if newest != trapped:
                             trapped = newest
@@ -85,9 +142,9 @@ def build(system):
 
         return StreamingResponse(feed(), media_type="text/event-stream")
 
-    async def decide(action, incident_id):
+    async def decide(action, incident_id, who, **options):
         try:
-            result = action(incident_id)
+            result = action(incident_id, who, **options)
             return store.public(await result if asyncio.iscoroutine(result) else result)
         except KeyError:
             raise HTTPException(404, "No such incident")
@@ -97,21 +154,75 @@ def build(system):
             raise HTTPException(503, f"Not deployed: {error}")
 
     @app.post("/api/incidents/{incident_id}/{action}")
-    async def act(incident_id: str, action: str):
+    async def act(request: Request, incident_id: str, action: str):
+        who = request.state.user[0]
         if action == "pull-request":
             incident = store.incidents.get(incident_id)
-            if not incident or not incident.get("patch") or incident["status"] not in ("patch_ready", "patched"):
+            if not incident or not incident.get("patch") or incident["status"] not in ("patch_ready", "patched") or incident["patch"].get("kind") == "rule":
                 raise HTTPException(409, "There is no verified patch to propose")
             try:
                 url = await reports.open_pull_request(incident)
             except reports.PullRequestError as error:
                 raise HTTPException(409, str(error))
-            store.save(incident, f"Pull request opened: {url}", "Human")
+            store.save(incident, f"Pull request opened: {url}", who)
+            store.audit(who, f"opened a pull request for {incident_id}", url)
             return {"url": url}
-        actions = {"approve": brain.approve, "reject": brain.reject, "retry": brain.retry, "dismiss": brain.dismiss}
+        if action == "excuse-field":
+            return await decide(brain.dismiss, incident_id, who, whole_field=True)
+        actions = {"approve": brain.approve, "reject": brain.reject, "retry": brain.retry, "dismiss": brain.dismiss, "block": brain.block}
         if action not in actions:
             raise HTTPException(404, "No such action")
-        return await decide(actions[action], incident_id)
+        return await decide(actions[action], incident_id, who)
+
+    @app.post("/api/mode/{mode}")
+    async def switch(request: Request, mode: str):
+        try:
+            policy.switch(mode, request.state.user[0])
+        except ValueError as error:
+            raise HTTPException(404, str(error))
+        return {"mode": policy.mode}
+
+    @app.post("/api/rules/{rule_id}/{action}")
+    async def change_rule(request: Request, rule_id: str, action: str):
+        try:
+            policy.change(rule_id, action, request.state.user[0])
+        except KeyError:
+            raise HTTPException(404, "No such rule")
+        except ValueError as error:
+            raise HTTPException(404, str(error))
+        return {"rules": policy.rules}
+
+    @app.get("/api/rules")
+    async def rules():
+        return {"rules": policy.rules}
+
+    @app.post("/api/release")
+    async def release(request: Request, given: Visitor):
+        """Lets an address back in, for the customer who calls because of a block page."""
+        visitor = given.visitor.strip()
+        gateway.strikes = {key: at for key, at in gateway.strikes.items() if not key.startswith(visitor + "|")}
+        sessions = {event["session"] for event in store.history if event["ip"] == visitor and event["session"]}
+        if not gateway.quarantine.release(visitor, sessions):
+            raise HTTPException(404, "This address is not locked out")
+        store.audit(request.state.user[0], f"let {visitor} back in")
+        return {"quarantined": gateway.quarantine.active()}
+
+    @app.get("/api/requests/{reference}")
+    async def look_up(reference: str):
+        """The request behind the reference on a block page."""
+        event = next((event for event in store.history if event["id"] == reference.strip().lower()), None)
+        if event is None:
+            raise HTTPException(404, "No request with this reference is remembered")
+        return event
+
+    @app.get("/api/audit")
+    async def audit():
+        return {"audit": store.audited(), "accounts": accounts.list()}
+
+    @app.get("/api/summary")
+    async def summary(days: int = 30):
+        days = max(1, min(days, 365))
+        return PlainTextResponse(reports.summary(store, policy, days), headers={"content-disposition": f'attachment; filename="summary-{days}-days.md"'})
 
     @app.get("/api/incidents/{incident_id}/files/{name}")
     async def download(incident_id: str, name: str):
@@ -124,6 +235,8 @@ def build(system):
 
     @app.post("/api/simulate/{name}")
     async def simulate(name: str):
+        if remote:  # the exploits are real, and this site belongs to real people
+            raise HTTPException(409, "The simulation only runs against the demo shop, never against a real site")
         if name not in SCENARIOS:
             raise HTTPException(404, "No such scenario")
         if name in running:
@@ -145,6 +258,8 @@ def build(system):
         if action == "export":
             return dataset.export(store, config.EXPORTS / "sentinel-dataset.jsonl")
         if action == "upload":
+            if remote:
+                raise HTTPException(409, "These examples hold what real visitors wrote. They stay on this machine.")
             try:
                 return await asyncio.to_thread(dataset.upload, config.EXPORTS / "sentinel-dataset.jsonl")
             except dataset.UploadError as error:
@@ -153,6 +268,8 @@ def build(system):
 
     @app.post("/api/reset")
     async def reset():
+        if remote:
+            raise HTTPException(409, "There is no demo to reset")
         if running:
             raise HTTPException(409, "Wait for the simulation to finish")
         await system.reset()

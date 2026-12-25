@@ -1,6 +1,8 @@
 """All settings in one place. Values come from .env or the environment."""
+import ipaddress
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -12,15 +14,38 @@ def _int(name, default):
     return int(os.environ.get(name) or default)
 
 
+def _list(name, default=""):
+    return [item.strip() for item in (os.environ.get(name) or default).split(",") if item.strip()]
+
+
 DATA = Path(os.environ.get("FEARLESS_DATA") or ROOT / "data")
 EXPORTS = Path(os.environ.get("FEARLESS_EXPORTS") or ROOT / "exports")
 
-HOST = "127.0.0.1"
-GATEWAY_PORT = _int("GATEWAY_PORT", 8080)  # what visitors use
-CONSOLE_PORT = _int("CONSOLE_PORT", 9000)  # the SOC dashboard, never routed through the gateway
+# The site to protect. Empty means the demo shop, which Fearless24 runs itself.
+PROTECT_URL = os.environ.get("PROTECT_URL", "").strip().rstrip("/")
+SITE_NAME = os.environ.get("SITE_NAME", "").strip() or (urlsplit(PROTECT_URL).hostname or "" if PROTECT_URL else "NovaShop")
+KEEP_HOST = _int("KEEP_HOST", 1)  # pass on the name the visitor typed, as sites with several names expect
+# A new site is only observed at first. Once somebody switches in the console, that choice counts.
+START_MODE = os.environ.get("START_MODE", "").strip().lower() or ("observe" if PROTECT_URL else "protect")
 
-# Peers allowed to state the visitor's address in X-Forwarded-For.
-TRUSTED_PROXIES = set((os.environ.get("TRUSTED_PROXIES") or "127.0.0.1,::1").split(","))
+HOST = "127.0.0.1"
+GATEWAY_HOST = os.environ.get("GATEWAY_HOST") or HOST
+GATEWAY_PORT = _int("GATEWAY_PORT", 8080)  # what visitors use
+CONSOLE_HOST = os.environ.get("CONSOLE_HOST") or HOST
+CONSOLE_PORT = _int("CONSOLE_PORT", 9000)  # the SOC dashboard, never routed through the gateway
+CONSOLE_NAMES = {"127.0.0.1", "localhost", *_list("CONSOLE_NAMES")}  # host names the dashboard answers to
+CONSOLE_HTTPS = _int("CONSOLE_HTTPS", 0)  # 1 when a proxy in front of the dashboard speaks HTTPS
+
+# Peers allowed to state the visitor's address in X-Forwarded-For: addresses or networks such as 10.0.0.0/8.
+TRUSTED_PROXIES = [ipaddress.ip_network(item, strict=False) for item in _list("TRUSTED_PROXIES", "127.0.0.1,::1")]
+SESSION_COOKIES = set(_list("SESSION_COOKIES"))  # empty: recognised by their usual names
+
+INSPECT_BYTES = _int("INSPECT_KB", 1024) * 1024  # longer JSON and forms are refused, longer files pass after the first part
+MAX_UPLOAD = _int("MAX_UPLOAD_MB", 100) * 1024 * 1024
+REQUESTS_PER_MINUTE = _int("REQUESTS_PER_MINUTE", 3000)  # for one address, 0 means no limit
+SITE_TIMEOUT = _int("SITE_TIMEOUT", 60)  # seconds to wait for the protected site
+# What one visitor may do in a minute before it looks odd. The demo shop is small, a real site is not.
+ODD = {"records": _int("ODD_RECORDS", 20 if PROTECT_URL else 5), "kilobytes": _int("ODD_KILOBYTES", 2000 if PROTECT_URL else 16)}
 
 # The agents' models come from A2Agent, OpenRouter or Featherless AI, all OpenAI-compatible. The first of
 # them that has a key is used. Without a key the agents use rules and codemods only.
@@ -54,6 +79,15 @@ SURGEON_THINKS = _int("SURGEON_THINKS", 1)  # small models patch better when the
 LLM_FREE = LLM_PROVIDER == "OpenRouter" and any(name.endswith(":free") for name in (SENTINEL_MODEL, INVESTIGATOR_MODEL, SURGEON_MODEL))
 LLM_PER_MINUTE = _int("LLM_PER_MINUTE", 18 if LLM_FREE else 0)  # 0 means no limit
 
+# A provider of models is a third party. On a real site the agents may show it visitors' requests only when somebody
+# allowed that here. E-mail addresses, card numbers and secrets are taken out in any case.
+MODELS_SEE_TRAFFIC = _int("MODELS_SEE_TRAFFIC", 0 if PROTECT_URL else 1)
+LLM_PER_DAY = _int("LLM_PER_DAY", 500 if PROTECT_URL else 0)  # so an attacker cannot run up a bill, 0 means no limit
+
+# Alerts are optional: one web address that receives a short message, without any visitor data.
+ALERT_WEBHOOK = os.environ.get("ALERT_WEBHOOK", "").strip()
+ALERT_SECRET = os.environ.get("ALERT_SECRET", "").strip()  # signs each message, so the receiver can check its origin
+
 REDIS_URL = os.environ.get("REDIS_URL", "").strip()
 QDRANT_URL = os.environ.get("QDRANT_URL", "").strip()
 
@@ -62,6 +96,8 @@ REVIEW_AT = 15  # below this the request is clean and no model is called
 INVESTIGATE_AT = 60  # open an incident and wake the Investigator
 TRAP_AT = 85  # certain enough to divert the request before it reaches the app
 QUARANTINE_SECONDS = _int("QUARANTINE_SECONDS", 1800)
+UPKEEP_SECONDS = _int("UPKEEP_SECONDS", 60)
+RETENTION_DAYS = _int("RETENTION_DAYS", 30)  # closed incidents, statistics and the decoy's log
 
 # Pull requests are optional: owner/name plus a token that can write to it.
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "").strip()

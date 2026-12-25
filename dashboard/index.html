@@ -11,12 +11,22 @@
   <header>
     <div class="brand">
       <h1>Fearless24</h1>
+      <span id="site" class="quiet"></span>
       <span id="threat" class="pill">Connecting</span>
+    </div>
+    <div class="account">
+      <div class="segmented" role="group" aria-label="Mode">
+        <button id="mode-observe" aria-pressed="false" title="Watch only. Every visitor reaches the site.">Observe</button>
+        <button id="mode-protect" aria-pressed="false" title="Stop attacks before they reach the site.">Protect</button>
+      </div>
+      <span id="user" class="quiet"></span>
+      <button id="sign-out" class="plain" hidden>Sign out</button>
     </div>
     <ul id="engines" aria-label="Engines"></ul>
   </header>
 
   <main>
+    <ul id="notices" class="notices" role="status"></ul>
     <section class="overview" aria-label="Overview">
       <div class="card health">
         <h2>Health</h2>
@@ -29,7 +39,7 @@
           <h2>Requests, last 2 minutes</h2>
           <ul class="legend">
             <li><i class="app"></i>Real site</li>
-            <li><i class="decoy"></i>Decoy</li>
+            <li><i class="decoy"></i><span id="stopped-label">Decoy</span></li>
           </ul>
         </div>
         <div id="chart"></div>
@@ -39,7 +49,7 @@
       <dl class="tiles" id="tiles"></dl>
     </section>
 
-    <section class="card simulate" aria-label="Attack simulation">
+    <section class="card simulate" id="simulation" aria-label="Attack simulation" hidden>
       <div>
         <h2>Attack simulation</h2>
         <p class="quiet" id="simulation-note">Plays real exploits against the local demo shop.</p>
@@ -52,20 +62,45 @@
       <div class="card">
         <h2>Incidents</h2>
         <ul id="incidents" class="incidents"></ul>
-        <p id="no-incidents" class="empty">No incidents. Run an attack simulation to see one unfold.</p>
+        <p id="no-incidents" class="empty">No incidents.</p>
       </div>
-      <article class="card" id="detail" aria-live="polite"><p class="empty">Select an incident to see its evidence, patch and timeline.</p></article>
+      <article class="card" id="detail" aria-live="polite"><p class="empty">Select an incident to see its evidence, fix and timeline.</p></article>
     </section>
 
     <section class="logs">
       <div class="card">
-        <div class="card-head"><h2>Honeypot</h2><span class="quiet" id="honeypot-note"></span></div>
+        <div class="card-head"><h2>Rules</h2><span class="quiet">In front of the site, page by page</span></div>
+        <div class="scroll"><table id="rules"></table></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Locked out</h2><span class="quiet" id="locked-note"></span></div>
+        <div class="scroll short"><table id="locked"></table></div>
+        <form id="lookup" class="lookup">
+          <label for="reference">Reference from a block page</label>
+          <input id="reference" autocomplete="off" spellcheck="false" maxlength="40" required>
+          <button>Look up</button>
+        </form>
+        <pre id="found" class="text" tabindex="0" hidden></pre>
+      </div>
+    </section>
+
+    <section class="logs">
+      <div class="card">
+        <div class="card-head"><h2 id="honeypot-title">Honeypot</h2><span class="quiet" id="honeypot-note"></span></div>
         <div class="scroll"><table id="honeypot"></table></div>
       </div>
       <div class="card">
         <div class="card-head"><h2>Live traffic</h2><span class="quiet" id="traffic-note"></span></div>
         <div class="scroll"><table id="traffic"></table></div>
       </div>
+    </section>
+
+    <section class="card" aria-label="Decisions and reports">
+      <div class="card-head">
+        <h2>Decisions of people</h2>
+        <a class="button" href="/api/summary?days=30">Summary of 30 days</a>
+      </div>
+      <details id="audit-box"><summary>Show who decided what</summary><div class="scroll"><table id="audit"></table></div></details>
     </section>
 
     <section class="card simulate" aria-label="Training data">
@@ -76,6 +111,15 @@
       <div class="buttons"><button id="dataset-export">Export dataset</button><button id="dataset-upload" class="plain">Upload to Adaption</button></div>
     </section>
   </main>
+  <dialog id="sign-in">
+    <form id="sign-in-form">
+      <h2>Sign in to Fearless24</h2>
+      <label>Name <input name="name" autocomplete="username" required></label>
+      <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+      <p id="sign-in-error" role="alert"></p>
+      <button class="primary">Sign in</button>
+    </form>
+  </dialog>
   <div id="toast" role="status" hidden></div>
   <script src="app.js"></script>
 </body>

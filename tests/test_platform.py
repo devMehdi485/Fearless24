@@ -1,0 +1,408 @@
+"""The parts a real site needs around the detection: privacy, limits, accounts, alerts, upkeep. No Docker, no model, no network."""
+import asyncio
+import hashlib
+import hmac
+import json
+import time
+
+import httpx
+import pytest
+
+from fearless import accounts as accounts_module
+from fearless import config
+from fearless.accounts import AccountError, Accounts
+from fearless.alerts import Alerts
+from fearless.capture import _read_body, is_secret, redact, route_shape, tracked_address, unknown_proxy, visitor_address
+from fearless.detect import Behaviour, inspect, refused, sign_in
+from fearless.gateway import Gateway
+from fearless.llm import LLMError, ModelClient, quote_untrusted
+from fearless.policy import Habits, Policy, variants
+from fearless.store import Store
+
+
+@pytest.fixture
+def store(tmp_path):
+    store = Store(tmp_path / "fearless.db")
+    yield store
+    store.close()
+
+
+# --- what is kept ----------------------------------------------------------------------
+def test_secret_fields_go_by_their_name():
+    secret = ("password", "newPassword", "user[password]", "pass", "api_key", "apiKey", "cardNumber", "card_number", "cvc", "access_token", "OTP", "password2")
+    assert all(map(is_secret, secret)), [name for name in secret if not is_secret(name)]
+    assert not any(map(is_secret, ("passenger", "compass", "tokenize", "card", "search", "spinner", "shipping", "sessions", "keyboard")))
+
+
+def test_a_password_with_a_quote_is_hidden_and_an_attack_in_it_is_not():
+    def kept(password):
+        captured = {"method": "POST", "path": "/login", "query": {}, "authenticated": False, "headers": {}, "json": {"user": {"name": "ann", "password": password}}}
+        stored, signals = redact(captured, inspect(captured))
+        return json.dumps(stored) + json.dumps([signal.as_dict() for signal in signals])
+
+    assert "me-77" not in kept("it's me-77") and "xx'x xx-xx" in kept("it's me-77")
+    assert "UNION" in kept("' UNION SELECT secret FROM users--")
+    assert "$ne" in kept({"$ne": None})
+
+
+def test_the_body_is_recognised_by_its_content():
+    attack = b'{"q": "\' OR 1=1--"}'
+    for claimed in ("application/json", "image/png", "text/plain", ""):
+        assert _read_body(attack, claimed)["json"]
+    form = _read_body(b"q=one&q=two&n=%3Cscript%3E", "application/x-www-form-urlencoded")["form"]
+    assert form == {"q#1": "one", "q": "two", "n": "<script>"}  # both are checked, whichever the site reads
+    parts = (b'--b\r\nContent-Disposition: form-data; name="note"\r\n\r\n<script>\r\n--b\r\nContent-Disposition: form-data; name="f"; '
+             b'filename="../../etc/passwd"\r\nContent-Type: image/png\r\n\r\n\x00\xff\r\n--b--\r\n')
+    read = _read_body(parts, "multipart/form-data; boundary=b")
+    assert read["form"] == {"note": "<script>"} and read["files"] == [{"field": "f", "name": "../../etc/passwd", "type": "image/png", "size": 2}]
+    kinds = {signal.attack_type for signal in inspect({"method": "POST", "path": "/", "headers": {}, **read})}
+    assert {"xss", "path_traversal"} <= kinds
+    assert _read_body(bytes(range(256)), "image/png") == {"binary": 256}
+
+
+def test_deep_or_broken_json_hides_nothing():
+    attack = "' UNION SELECT secret FROM users--"
+    for value in (attack, "".join(f"\\u{ord(letter):04x}" for letter in attack)):
+        bodies = [f'{"[" * depth}"{value}"{"]" * depth}' for depth in (10, 70, 900, 5000)] + [f'{{"a": "{value}", }}', '{"a":' * 900 + f'"{value}"' + "}" * 900]
+        for body in bodies:
+            captured = {"method": "POST", "path": "/", "query": {}, "authenticated": False, "headers": {}, **_read_body(body.encode(), "application/json")}
+            signals = inspect(captured)
+            assert signals and signals[0].score >= config.TRAP_AT, body[:40]
+            redact(captured, signals)
+    assert "json" in _read_body(b'{"a": [{"b": {"c": [1, 2]}}]}', "application/json")
+
+
+def test_models_get_no_personal_data():
+    text = quote_untrusted({"note": "Write to awa.k@example.org or call +226 70 12 34 56, card 4111 1111 1111 1111, order 1234, ' OR 1=1--"})
+    assert not any(part in text for part in ("awa.k", "70 12 34", "4111")) and "order 1234" in text and "OR 1=1--" in text
+
+
+# --- who is asking ----------------------------------------------------------------------
+class Request:
+    def __init__(self, peer, forwarded=""):
+        self.client, self.headers = type("Peer", (), {"host": peer}), {"x-forwarded-for": forwarded} if forwarded else {}
+
+
+def test_only_our_own_proxies_are_believed(monkeypatch):
+    import ipaddress
+    monkeypatch.setattr(config, "TRUSTED_PROXIES", [ipaddress.ip_network(item) for item in ("127.0.0.1", "10.0.0.0/8")])
+    assert visitor_address(Request("203.0.113.1", "1.2.3.4")) == "203.0.113.1"  # a stranger may claim anything
+    assert visitor_address(Request("127.0.0.1", "1.2.3.4, 203.0.113.1, 10.0.0.7")) == "203.0.113.1"
+    assert visitor_address(Request("127.0.0.1")) == "127.0.0.1"
+    assert unknown_proxy(Request("172.18.0.1", "1.2.3.4")) and not unknown_proxy(Request("10.0.0.7", "1.2.3.4"))
+    assert not unknown_proxy(Request("8.8.8.8", "1.2.3.4")) and not unknown_proxy(Request("172.18.0.1"))
+    assert tracked_address("2001:db8:1:2:aaaa::1") == tracked_address("2001:db8:1:2:bbbb::9") == "2001:db8:1:2::/64"
+
+
+def test_pages_that_differ_only_by_a_number_are_one_page():
+    assert route_shape("/orders/17/items/9") == "/orders/{id}/items/{id}"
+    assert route_shape("/u/3f2504e0-4f89-41d3-9a0c-0305e82c3301") == "/u/{id}" and route_shape("/blog/a-short-title") == "/blog/a-short-title"
+
+
+# --- behaviour on sites unlike the demo --------------------------------------------------
+def test_sign_ins_are_found_in_many_forms():
+    post = lambda **body: {"method": "POST", "path": "/login", "headers": {"referer": "https://site.example/login?next=/"}, **body}
+    assert sign_in(post(form={"user[email]": "Awa@x.org", "user[password]": "x"})) == "awa@x.org"
+    assert sign_in(post(json={"user": {"email": "awa", "password": "x"}})) == "awa" and sign_in(post(form={"q": "x"})) is None
+    form = post(form={"email": "awa", "password": "x"})
+    assert refused(form, 200, {"content-type": "text/html"}) and refused(form, 302, {"location": "/login?error=1"}) and refused(form, 422, {})
+    assert not refused(form, 302, {"location": "/account"}) and not refused(post(json={"email": "a", "password": "x"}), 200, {"content-type": "application/json"})
+
+
+def test_a_busy_page_raises_its_own_limit():
+    class Clock:
+        now = 0.0
+
+        def __call__(self):
+            return self.now
+
+    clock, habits = Clock(), Habits()
+    watch = Behaviour(clock, {"records": 20}, habits.usual, habits.learn)
+    file = lambda n: {"method": "GET", "path": f"/files/{n}", "authenticated": True}
+
+    def reads(visitor, many):
+        return max((signal.score for n in range(0, many * 2, 2) for signal in watch.observe(visitor, file(n), 200, 100)), default=0)
+
+    assert reads("clerk 0", 30) >= 60  # odd at first
+    for number in range(1, 40):  # on this site clerks open thirty files a minute
+        reads(f"clerk {number}", 30)
+        clock.now += 61
+    assert habits.usual("records", "/files/{id}") == 30
+    assert reads("clerk 41", 45) == 0 and reads("thief", 200) >= config.TRAP_AT
+
+
+def test_one_attacker_does_not_teach_the_site():
+    habits = Habits()
+    for peak in [4] * 40 + [5000]:
+        habits.learn("records", "/files/{id}", peak)
+    assert habits.usual("records", "/files/{id}") == 4
+
+
+def test_scanning_for_pages_is_noticed_and_missing_pictures_are_not():
+    ask = lambda path: {"method": "GET", "path": path, "headers": {}}
+    watch = Behaviour()
+    assert not any(watch.observe("reader", ask(f"/img/{n}.png"), 404, 10) for n in range(100))
+    scores = [max((signal.score for signal in watch.observe("scanner", ask(f"/old-{n}"), 404, 10)), default=0) for n in range(60)]
+    assert scores[20] == 0 and scores[24] == 60 and scores[-1] >= config.TRAP_AT
+
+
+# --- rules ---------------------------------------------------------------------------------
+INCIDENT = {"id": "INC-009", "attack_type": "sqli", "method": "GET", "path": "/find", "route": "/find", "title": "SQL injection", "score": 95, "status": "patching",
+            "actors": [{"ip": "203.0.113.1", "client": "c", "session": ""}], "injection": {"where": "query", "name": "q"}, "spot": {"where": "query", "name": "q"},
+            "signals": [{"name": "q", "value": "x' OR 1=1--"}], "requests": [{"method": "GET", "path": "/find", "query": {"q": "x' OR 1=1--"}, "headers": {}}]}
+
+
+def ask(value, name="q", path="/find", **more):
+    return {"method": "GET", "path": path, "query": {name: value}, "headers": {}, "authenticated": False, **more}
+
+
+def test_a_rule_is_as_strict_as_the_honest_visitors_allow(store):
+    policy = Policy(store)
+    vague = policy.propose(INCIDENT, [])
+    assert vague["thin"] and vague["rule"]["allow"] is None and all(step["ok"] for step in vague["steps"])
+    for number in range(30):
+        policy.habits.see(ask(str(number)))
+    strict = policy.propose(INCIDENT, [])
+    assert not strict["thin"] and "a number" in strict["rule"]["title"]
+    policy.habits.see(ask("O'Neill"))  # one real customer writes this, so no strict form fits any more
+    assert policy.propose(INCIDENT, [])["rule"]["allow"] is None
+
+
+def test_a_rule_that_would_stop_honest_visitors_is_never_offered(store):
+    honest = [{"route": "app", "score": 0, "ip": "192.0.2.1", "client": "x", "request": ask("O'Neill"), "at": 0, "size": 1}] * 3
+    result = Policy(store).propose(INCIDENT, honest)
+    assert "rule" not in result and "honest requests still pass" in result["reason"]
+
+
+def test_a_limit_leaves_room_for_honest_visitors(store):
+    def reads(ip, many):
+        return [{"route": "app", "score": 0, "ip": ip, "client": "c", "request": ask("", path=f"/files/{n}"), "at": 100 + n / 10, "size": 1} for n in range(many)]
+
+    theft = {**INCIDENT, "attack_type": "idor", "injection": None, "path": "/files/3"}
+    good = Policy(store).propose(theft, reads("203.0.113.1", 40) + reads("192.0.2.1", 6))
+    assert good["rule"]["most"] == 12 and good["rule"]["route"] == "/files/{id}"
+    assert "rule" not in Policy(store).propose(theft, reads("203.0.113.1", 40) + reads("192.0.2.1", 30))  # cannot be told apart
+
+
+def test_the_disguises_used_to_test_a_rule_are_real():
+    for label, value in variants("x' UNION SELECT a FROM b--").items():
+        assert inspect(ask(value))[0].score >= config.TRAP_AT, label
+
+
+def test_an_exception_is_as_narrow_as_it_says(store):
+    policy = Policy(store)
+    alarm = {**INCIDENT, "attack_type": "xss", "signals": [{"name": "q", "value": "<script>a(1)</script>"}]}
+    passes = lambda value, **more: not policy.heed(ask(value, **more), inspect(ask(value, **more)))
+    policy.excuse(alarm, "awa")
+    assert passes("<script>a(2)</script>") and not passes("<script src=//evil.example></script>") and not passes("<script>a(1)</script>", path="/other")
+    policy.excuse(alarm, "awa", whole_field=True)
+    assert passes("<script src=chart.js></script>", authenticated=True) and not passes("<script src=chart.js></script>")
+    assert policy.heed(ask("' OR 1=1--", authenticated=True), inspect(ask("' OR 1=1--")))  # another kind of attack in the same field
+    assert len(Policy(store).rules) == 2 and [entry["who"] for entry in store.audited()] == ["awa", "awa"]
+
+
+# --- the gateway keeps its nerve -------------------------------------------------------------
+def gateway(store, monkeypatch, **replaced):
+    class Site:
+        remote, url, source = True, "http://site.invalid", ""
+
+    class Decoy:
+        url = ""
+
+        def bait_in(self, *_):
+            return None
+
+        async def page(self, *_):
+            return None
+
+        def record(self, *_):
+            pass
+
+        def adopt_session(self, *_):
+            pass
+
+    class Quiet:
+        def recognise(self, *_):
+            return None
+
+    class Bus:
+        def __init__(self):
+            self.events = []
+
+        def publish(self, event):
+            self.events.append(event)
+
+    policy = Policy(store)
+    policy.mode = "protect"
+    gate = Gateway(Site(), Decoy(), Quiet(), Bus(), policy)
+    gate.http = httpx.AsyncClient(transport=httpx.MockTransport(replaced.get("site", lambda request: answer())))
+    return gate
+
+
+def answer(status=200, body=b"fine", **headers):
+    """Like a real server: the body arrives in pieces, after the headers."""
+    async def pieces():
+        yield body
+
+    return httpx.Response(status, content=pieces(), headers=headers)
+
+
+def through(gate, *requests):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gate.app, client=("127.0.0.1", 1)), base_url="http://site.example") as visitor:
+            return [await visitor.request(method, path, **options) for method, path, options in requests]
+
+    return asyncio.run(run())
+
+
+def test_a_defect_in_the_checks_does_not_take_the_site_down(store, monkeypatch):
+    gate = gateway(store, monkeypatch)
+    monkeypatch.setattr("fearless.gateway.inspect", lambda captured: 1 / 0)
+    assert through(gate, ("GET", "/", {}))[0].text == "fine" and gate.problems["own_errors"] == 1
+
+
+def test_a_flood_from_one_address_is_cut_off(store, monkeypatch):
+    monkeypatch.setattr(config, "REQUESTS_PER_MINUTE", 10)
+    monkeypatch.setattr("fearless.gateway.time.time", lambda: 6000.0)
+    gate = gateway(store, monkeypatch)
+    flood = [("GET", "/", {"headers": {"x-forwarded-for": "203.0.113.1"}})] * 15
+    answers = [reply.status_code for reply in through(gate, *flood, ("GET", "/", {"headers": {"x-forwarded-for": "192.0.2.1"}}))]
+    assert answers == [200] * 10 + [429] * 5 + [200] and gate.problems["flooding"] == 5
+
+
+def test_compression_does_not_hide_how_much_was_read(store, monkeypatch):
+    import gzip
+    packed = gzip.compress(b'{"rows": "' + b"a" * 60_000 + b'"}')
+    gate = gateway(store, monkeypatch, site=lambda request: answer(body=packed, **{"content-encoding": "gzip", "content-type": "application/json"}))
+    reply = through(gate, ("GET", "/api/list", {}))[0]
+    assert reply.json()["rows"] == "a" * 60_000 and reply.headers["content-encoding"] == "gzip" and gate.bus.events[0]["size"] > 60_000 > len(packed)
+
+
+def test_a_block_page_repeats_nothing_the_visitor_sent(store, monkeypatch):
+    reply = through(gateway(store, monkeypatch), ("GET", "/x", {"params": {"q": "<script>alert(1)</script>"}, "headers": {"accept": "text/html"}}))[0]
+    assert reply.status_code == 403 and "alert" not in reply.text
+
+
+# --- people ------------------------------------------------------------------------------------
+def test_accounts(store, monkeypatch):
+    book = Accounts(store)
+    assert not book.needed
+    for name, password in (("awa", "short"), ("a b;", "long enough password")):
+        with pytest.raises(AccountError):
+            book.add(name, password)
+    book.add("Awa", "a test password 1")
+    assert book.needed and "a test password 1" not in str(store.db.execute("SELECT * FROM users").fetchall())
+    enter = lambda name, password: book.sign_in(name, "192.0.2.1", book.fits(password, book.stored(name)))
+    assert enter("awa", "wrong") is None and enter("nobody", "a test password 1") is None
+    cookie = enter("AWA", "a test password 1")
+    assert book.who(cookie) == ("awa", "admin") and book.who("invented") is None and book.who(None) is None
+    book.remove("awa")
+    assert book.who(cookie) is None  # at once, not when the session ends
+    for _ in range(accounts_module.GUESSES):
+        enter("paul", "wrong")
+    assert book.too_many("paul", "192.0.2.9") and not book.too_many("ines", "192.0.2.9")
+
+
+def test_the_console_asks_who_you_are(store):
+    from fearless.console import build
+
+    class Anything:
+        def __getattr__(self, name):
+            return Anything()
+
+        def __call__(self, *_, **__):
+            return []
+
+    system, book = Anything(), Accounts(store)
+    system.store, system.accounts, system.policy, system.live = store, book, Policy(store), type("Live", (), {"remote": True})
+    book.add("awa", "a test password 1")
+    book.add("paul", "a test password 2", "viewer")
+
+    async def run():
+        transport = httpx.ASGITransport(build(system))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9000", headers={"x-fearless24": "console"}) as client:
+            enter = lambda name, password: client.post("/api/session", json={"name": name, "password": password})
+            assert (await client.get("/healthz")).json() == {"ok": True} and (await client.get("/")).status_code == 200
+            assert (await client.get("/api/audit")).status_code == 401 and (await client.post("/api/mode/protect")).status_code == 401
+            assert (await enter("paul", "nope")).status_code == 401
+            cookie = (await enter("paul", "a test password 2")).headers["set-cookie"]
+            assert "HttpOnly" in cookie and "samesite=strict" in cookie.lower()
+            assert (await client.get("/api/audit")).status_code == 200 and (await client.post("/api/mode/protect")).status_code == 403
+            await client.delete("/api/session")
+            assert (await client.get("/api/audit")).status_code == 401
+            await enter("awa", "a test password 1")
+            assert (await client.post("/api/mode/protect")).json() == {"mode": "protect"}
+            assert store.audited()[0] | {"at": 0} == {"at": 0, "who": "awa", "action": "switched to protect mode", "detail": ""}
+            assert (await client.post("/api/mode/protect", headers={"x-fearless24": ""})).status_code == 403
+            assert (await client.get("/api/audit", headers={"host": "evil.example"})).status_code == 403
+
+    asyncio.run(run())
+
+
+# --- alerts, costs, upkeep ------------------------------------------------------------------------
+def test_an_alert_is_signed_and_says_nothing_about_visitors():
+    received = []
+
+    def receive(request):
+        received.append(request)
+        return httpx.Response(200)
+
+    async def run():
+        alerts = Alerts("https://hooks.example/x", "shared", httpx.MockTransport(receive))
+        for _ in range(3):
+            alerts.incident(INCIDENT, "attack")  # told once
+        alerts.incident(INCIDENT, "decision")
+        for number in range(100):
+            alerts.incident({**INCIDENT, "id": f"INC-{number}"}, "attack")
+        task = asyncio.create_task(alerts.run())
+        while not alerts.waiting.empty():
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    asyncio.run(run())
+    body = received[0].content
+    assert received[0].headers["x-fearless24-signature"] == "sha256=" + hmac.new(b"shared", body, hashlib.sha256).hexdigest()
+    assert "INC-009" in json.loads(body)["text"] and b"203.0.113" not in body and b"1=1" not in body
+    assert len(received) == 30 and "held back" in json.loads(received[-1].content)["text"]
+
+
+def test_alerts_only_travel_encrypted():
+    with pytest.raises(SystemExit):
+        Alerts("http://hooks.example/x", "")
+
+
+def test_the_daily_limit_holds_across_a_restart(store, monkeypatch):
+    monkeypatch.setattr(config, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(config, "LLM_PER_DAY", 3)
+    sent = []
+
+    def respond(request):
+        sent.append(1)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "fine"}}]})
+
+    async def run(client, times):
+        for _ in range(times):
+            await client.chat("t", "m", 1, "s", "u")
+
+    asyncio.run(run(ModelClient(httpx.MockTransport(respond), store), 2))
+    with pytest.raises(LLMError, match="limit of 3 model calls"):
+        asyncio.run(run(ModelClient(httpx.MockTransport(respond), store), 2))
+    assert len(sent) == 3
+
+
+def test_models_see_a_real_site_only_with_permission(monkeypatch):
+    monkeypatch.setattr(config, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(config, "MODELS_SEE_TRAFFIC", 0)
+    assert not ModelClient().enabled
+
+
+def test_old_incidents_are_deleted_and_open_ones_are_not(store):
+    fields = {"requests": [], "status": "patched"}
+    old, waiting, new = store.new_incident(**fields), store.new_incident(**{**fields, "status": "patch_ready"}), store.new_incident(**fields)
+    for incident in (old, waiting, new):
+        store.save(incident)
+    old["updated_at"] = waiting["updated_at"] = time.time() - 40 * 86400
+    assert [item["id"] for item in store.forget(30)] == ["INC-001"] and set(store.incidents) == {"INC-002", "INC-003"}
+    del store.incidents["INC-003"], store.incidents["INC-002"]
+    assert store.new_incident(**fields)["id"] == "INC-004"  # numbers are never used again

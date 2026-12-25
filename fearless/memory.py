@@ -103,6 +103,14 @@ class ImmuneMemory:
             return None
         return {"match": "similar", "similarity": round(hits[0].score, 3), **hits[0].payload} if hits else None
 
+    def forget(self, incident_id):
+        """Unlearns what came from a false alarm."""
+        keys = [key for key, payload in self.exact.items() if payload["incident"] == incident_id]
+        if keys:
+            self.client.delete(COLLECTION, points_selector=[str(uuid.uuid5(uuid.NAMESPACE_OID, key)) for key in keys])
+        for key in keys:
+            del self.exact[key]
+
     def forget_all(self):
         self.client.delete_collection(COLLECTION)
         self._create()

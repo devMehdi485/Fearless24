@@ -1,6 +1,8 @@
 """Wires all layers together and owns their life cycle."""
 import asyncio
 import logging
+import shutil
+import time
 
 import uvicorn
 
@@ -8,13 +10,16 @@ from target_app import seed
 
 from . import bus as event_bus
 from . import config, sandbox
+from .accounts import Accounts
+from .alerts import Alerts
 from .brain import Brain
 from .gateway import Gateway
 from .honeypot import Honeypot
 from .llm import ModelClient
 from .memory import ImmuneMemory
+from .policy import Habits, Policy
 from .store import Store
-from .targets import LiveApp
+from .targets import LiveApp, RemoteSite
 
 log = logging.getLogger("fearless")
 ORIGINAL = config.ROOT / "target_app" / "app.py"
@@ -28,27 +33,58 @@ class System:
     async def start(self, llm=None):
         config.DATA.mkdir(parents=True, exist_ok=True)
         config.EXPORTS.mkdir(parents=True, exist_ok=True)
-        self.live_db = config.DATA / "live.db"
+        self.store = Store(config.DATA / "fearless.db")
+        self.accounts = Accounts(self.store)
+        if config.CONSOLE_HOST not in ("127.0.0.1", "::1", "localhost") and not self.accounts.needed:
+            raise SystemExit("The console would be open to the network. Create an account first: python run.py add-user NAME")
+        self.live_db, original = config.DATA / "live.db", ""
+        if config.PROTECT_URL:
+            self.live = RemoteSite(config.PROTECT_URL)
+        else:
+            original = self._demo_shop()
+        self.policy, self.alerts = Policy(self.store), Alerts()
+        self.llm = llm or ModelClient(store=self.store)
+        self.memory = ImmuneMemory(config.QDRANT_URL, config.DATA / "memory")
+        self.bus = await event_bus.connect(config.REDIS_URL)
+        self.honeypot = Honeypot(self.llm, self.live_db)
+        await asyncio.gather(self.live.start(), self.honeypot.start(original))
+        self.gateway = Gateway(self.live, self.honeypot, self.memory, self.bus, self.policy)
+        self.brain = Brain(self.live, self.gateway, self.memory, self.store, self.llm, self.policy)
+        self.brain.news = self.alerts.incident
+        self.background = [asyncio.create_task(item) for item in (
+            self.bus.consume(self._consume), self._watch_sandbox(), self.honeypot.invent_people(), self.alerts.run(), self._upkeep())]
+        self.brain.resume()
+        return self
+
+    def _demo_shop(self):
         if not self.live_db.exists():
             seed.create(self.live_db, seed.fake_people(200, seed=1))
         # Approved patches survive a restart. The original in target_app/ is never modified.
         deployed = config.DATA / "deployed_app.py"
         original = ORIGINAL.read_text(encoding="utf-8")
-        self.llm = llm or ModelClient()
-        self.store = Store(config.DATA / "fearless.db")
-        self.memory = ImmuneMemory(config.QDRANT_URL, config.DATA / "memory")
-        self.bus = await event_bus.connect(config.REDIS_URL)
         self.live = LiveApp(deployed.read_text(encoding="utf-8") if deployed.exists() else original, self.live_db)
         if deployed.exists():  # count on from where the last run stopped
             self.live.version += sum(item["status"] == "patched" for item in self.store.incidents.values())
-        self.honeypot = Honeypot(self.llm, self.live_db)
-        await asyncio.gather(self.live.start(), self.honeypot.start(original))
-        self.gateway = Gateway(self.live, self.honeypot, self.memory, self.bus)
-        self.brain = Brain(self.live, self.gateway, self.memory, self.store, self.llm)
-        self.background = [asyncio.create_task(item) for item in (
-            self.bus.consume(self._consume), self._watch_sandbox(), self.honeypot.invent_people())]
-        self.brain.resume()
-        return self
+        return original
+
+    async def _upkeep(self):
+        """Once a minute: write statistics and habits, watch whether the site answers, delete what is too old."""
+        was_up, cleaned = True, 0.0
+        while True:
+            await asyncio.sleep(config.UPKEEP_SECONDS)
+            try:
+                self.store.tick()
+                self.policy.tick()
+                if self.gateway.site_up != was_up:
+                    was_up = self.gateway.site_up
+                    self.alerts.tell("site_up" if was_up else "site_down")
+                if config.RETENTION_DAYS and time.monotonic() - cleaned > 86400:
+                    cleaned = time.monotonic()
+                    for incident in self.store.forget(config.RETENTION_DAYS):
+                        shutil.rmtree(config.EXPORTS / incident["id"], ignore_errors=True)
+                    await asyncio.to_thread(self.honeypot.forget, config.RETENTION_DAYS)
+            except Exception:
+                log.exception("The upkeep did not finish and runs again in a minute")
 
     async def _consume(self, event):
         try:
@@ -57,6 +93,9 @@ class System:
             log.exception("Event %s could not be handled", event.get("id"))
 
     async def _watch_sandbox(self):
+        if self.live.remote:
+            self.sandbox_state = {"ready": False, "detail": "Not needed, rules are tested on recorded requests"}
+            return
         while True:
             try:
                 await sandbox.prepare()
@@ -66,14 +105,18 @@ class System:
             await asyncio.sleep(30)
 
     async def reset(self):
-        """Back to the vulnerable original, with an empty memory. For repeating the demo."""
+        """Back to the vulnerable original, with an empty memory. For repeating the demo, never for a real site."""
+        if self.live.remote:
+            raise RuntimeError("There is no demo to reset")
         await self.brain.close()
         self.store.reset()
         self.memory.forget_all()
         self.brain.cleared.clear()
         self.brain.sentinel.seen.clear()
         self.gateway.quarantine.until.clear()
-        self.gateway.behaviour.__init__()
+        self.gateway.behaviour.clear()
+        self.policy.rules.clear()
+        self.policy.habits = Habits()
         self.honeypot.reset()
         (config.DATA / "deployed_app.py").unlink(missing_ok=True)
         await self.live.stop()
@@ -92,6 +135,8 @@ class System:
         await asyncio.gather(self.live.stop(), self.honeypot.stop())
         await self.gateway.close()
         await self.llm.close()
+        await self.alerts.close()
+        self.policy.tick()
         self.memory.close()
         self.store.close()
 
@@ -101,12 +146,16 @@ async def serve():
 
     system = await System().start()
     servers = [
-        uvicorn.Server(uvicorn.Config(app, host=config.HOST, port=port, log_level="warning", access_log=False, server_header=False,
-                                      timeout_graceful_shutdown=2))
-        for app, port in ((system.gateway.app, config.GATEWAY_PORT), (build(system), config.CONSOLE_PORT))
+        # Fearless24 decides itself which proxy to believe, so uvicorn must leave the visitor's address alone.
+        uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning", access_log=False, server_header=False, date_header=True,
+                                      proxy_headers=False, timeout_graceful_shutdown=2))
+        for app, host, port in ((system.gateway.app, config.GATEWAY_HOST, config.GATEWAY_PORT), (build(system), config.CONSOLE_HOST, config.CONSOLE_PORT))
     ]
-    print(f"\n  Shop, protected:  http://{config.HOST}:{config.GATEWAY_PORT}\n  SOC dashboard:    http://{config.HOST}:{config.CONSOLE_PORT}\n")
-    print("  Agents:           " + (f"models on {config.LLM_PROVIDER}" if system.llm.enabled else "rules and codemods only (no model key in .env)"))
+    print(f"\n  {config.SITE_NAME}, protected:  http://{config.GATEWAY_HOST}:{config.GATEWAY_PORT}\n  SOC dashboard:       http://{config.CONSOLE_HOST}:{config.CONSOLE_PORT}\n")
+    if system.live.remote:
+        print(f"  Real site:        {config.PROTECT_URL}\n  Mode:             {system.policy.mode}")
+    print("  Agents:           " + (f"models on {config.LLM_PROVIDER}" if system.llm.enabled else "rules only (no model key in .env)" if system.llm.allowed
+                                    else "rules only (MODELS_SEE_TRAFFIC is not set)"))
     print(f"  Event bus:        {system.bus.name}\n  Immune memory:    {system.memory.name}\n\n  Ctrl+C stops everything.\n", flush=True)
     tasks = [asyncio.create_task(server.serve()) for server in servers]
     try:

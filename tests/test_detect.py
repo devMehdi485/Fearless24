@@ -4,9 +4,10 @@ import time
 
 import pytest
 
-from fearless.config import REVIEW_AT, TRAP_AT
+from fearless.config import INVESTIGATE_AT, REVIEW_AT, TRAP_AT
 from fearless.detect import Behaviour, fingerprint, inspect
 from fearless.memory import ImmuneMemory, memorable
+from texts import ATTACK_TEXTS, HONEST_TEXTS
 
 
 def get(path="/api/products", **query):
@@ -33,6 +34,33 @@ HONEST = [
 def test_attack_is_trapped(kind, value):
     top = inspect(get(search=value))[0]
     assert (top.attack_type, top.score >= TRAP_AT) == (kind, True), top
+
+
+def test_difficult_attacks_are_trapped():
+    missed = [(kind, value) for kind, value in ATTACK_TEXTS if not (found := inspect(get(q=value))) or found[0].score < TRAP_AT]
+    assert not missed
+
+
+def test_difficult_honest_texts_open_no_incident():
+    """On a real site every one of these is a customer. None may be stopped, or even become an incident."""
+    wrong = [(value, found[0].reason) for value in HONEST_TEXTS if (found := inspect(get(q=value))) and found[0].score >= INVESTIGATE_AT]
+    assert not wrong
+
+
+@pytest.mark.parametrize("piece", ["<", "'", "a' or ", "/*", "--", "&lt;", "%25", "<a ", "../", "$(", "select ", "{{", "\\"])
+def test_no_text_can_keep_the_checks_busy(piece):
+    """Ten times the text may take about ten times as long. A pattern that backtracks would take a hundred times."""
+    def seconds(size):
+        request = get(q=(piece * size)[:size])
+        return min(_timed(request) for _ in range(3))
+
+    assert seconds(200_000) < 25 * max(seconds(20_000), 0.004)
+
+
+def _timed(request):
+    started = time.perf_counter()
+    inspect(request)
+    return time.perf_counter() - started
 
 
 @pytest.mark.parametrize("value", HONEST)

@@ -11,7 +11,7 @@ import time
 import unicodedata
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass
-from urllib.parse import unquote_plus
+from urllib.parse import unquote_plus, urlsplit
 
 
 @dataclass
@@ -19,7 +19,7 @@ class Signal:
     attack_type: str
     score: int
     reason: str
-    where: str = ""  # query, json, path, header or behaviour
+    where: str = ""  # query, json, form, text, path, header or behaviour
     name: str = ""  # which parameter
     value: str = ""  # the raw value that triggered it
 
@@ -27,32 +27,49 @@ class Signal:
         return asdict(self)
 
 
-# (attack type, score, reason, pattern). Patterns run on normalized text.
+# (attack type, score, reason, pattern). Patterns run on normalized text. Each has to read hostile text in
+# linear time, and to leave alone people who write "dog & cat food" or 'the "red" one -- is it new?'.
 SIGNATURES = [
-    ("sqli", 95, "UNION SELECT", r"\bunion\b\s+(?:all\s+)?\(?\s*select\b"),
-    ("sqli", 92, "stacked SQL statement", r";\s*(?:drop|delete|insert|update|alter|create)\s+\w"),
-    ("sqli", 90, "always-true condition after a quote", r"['\"]\s*\)*\s*(?:or|and|\|\|)\s+\(*\s*['\"]?[\w]+['\"]?\s*(?:=|like|<|>|is\b)"),
+    ("sqli", 95, "UNION SELECT", r"\bunion\b\s+(?:all\s+|distinct\s+)?\(?\s*select\b(?=.{0,200}?(?:,|\bfrom\b|\bnull\b|\d|\*|'|@@|\())"),
+    ("sqli", 92, "stacked SQL statement", r";\s*(?:drop\s+(?:table|database|index|view|schema|user)|delete\s+from|insert\s+into|update\s+[\w.]+\s+set"
+                                          r"|alter\s+(?:table|user|database)|create\s+(?:table|user|function|trigger|database)|truncate\s+table|exec(?:ute)?\s+\w|shutdown\b)"),
+    ("sqli", 90, "always-true condition after a quote", r"['\"]\s*\)*\s*(?:or|and|\|\|)\s+\(*\s*['\"]?[\w]*['\"]?\s*(?:=|<|>|is\s+(?:not\s+)?null|like\s*['\"][^'\"]{0,40}%)"),
     ("sqli", 90, "database delay function", r"\b(?:sleep|benchmark|pg_sleep|randomblob)\s*\(\s*\d"),
-    ("sqli", 88, "quote followed by a SQL comment", r"['\"]\s*\)*\s*(?:--|#|/\*)"),
+    ("sqli", 92, "SQL Server delay", r"\bwaitfor\s+delay\b"),
+    ("sqli", 90, "XML function that leaks data", r"\b(?:extractvalue|updatexml)\s*\("),
+    ("sqli", 90, "writing a file from SQL", r"\binto\s+(?:outfile|dumpfile)\b"),
+    ("sqli", 88, "always-true condition", r"\b(?:or|and)\s+(\d{1,9})\s*=\s*\1\b"),
+    ("sqli", 88, "quote followed by a SQL comment", r"^[^'\"]*(?:'|(?<!\d)\")\s*\)*\s*(?:--|#|/\*)"),
     ("sqli", 86, "database schema table", r"\b(?:information_schema|sqlite_master|pg_catalog)\b"),
-    # Weak on purpose: people write 'red' or blue in white. It only asks the Sentinel to look.
-    ("sqli", 35, "SQL condition after a quote", r"['\"]\s*\)*\s*(?:or|and)\s+\w+\s+(?:glob|in|between|regexp|match|not|or|and)\b"),
-    ("sqli", 50, "SELECT ... FROM", r"\bselect\b.{1,80}\bfrom\b"),
+    # Weak on purpose: people write 'red' or blue in white, and "wow" #vintage. These only ask the Sentinel to look.
+    ("sqli", 45, "SQL comment after a quote", r"['\"]\s*\)*\s*(?:--|#|/\*)"),
+    ("sqli", 35, "SQL condition after a quote", r"['\"]\s*\)*\s*(?:or|and)\s+\w+\s+(?:glob|in|between|regexp|match|not|or|and|like|is)\b"),
+    ("sqli", 50, "SELECT ... FROM", r"\bselect\b.{1,80}\bfrom\b|\bunion\s+select\b"),
     ("xss", 95, "script tag", r"<\s*/?\s*script\b"),
-    ("xss", 92, "event handler in markup", r"<[^>]*[\s/'\"]on[a-z]{3,20}\s*="),
-    ("xss", 88, "javascript: link in markup", r"<[^>]+(?:href|src|action)\s*=\s*['\"]?\s*javascript:"),
+    ("xss", 92, "event handler in markup", r"<[^<>]*[\s/'\"]on[a-z]{3,20}\s*="),
+    ("xss", 88, "javascript: link in markup", r"<[^<>]+(?:href|src|action)\s*=\s*['\"]?\s*javascript:"),
     ("xss", 65, "active HTML element", r"<\s*(?:iframe|object|embed|svg|math|base|form)\b"),
     ("xss", 60, "script access to cookies", r"\bdocument\s*\.\s*(?:cookie|domain)|\blocalstorage\b"),
-    ("xss", 30, "HTML markup", r"<\s*[a-z][^>]*>"),
-    ("path_traversal", 90, "path traversal", r"(?:\.\./){2,}|\.\./.*(?:etc/|windows|\.env)"),
-    ("command_injection", 90, "shell command", r"[;|&`]\s*(?:cat|curl|wget|nc|bash|sh|powershell|whoami)\b\s*[\w/.-]*|\$\((?:cat|curl|wget|id|whoami)"),
-    ("command_injection", 98, "JNDI lookup", r"\$\{\s*jndi\s*:"),
+    ("xss", 30, "HTML markup", r"<\s*[a-z][^<>]*>"),
+    ("path_traversal", 90, "path traversal", r"(?:\.{2,4}[\\/]{1,2}){2,}|\.\.[\\/][^\s]{0,200}?(?:etc/|windows|\.env)"),
+    ("path_traversal", 88, "system file", r"/etc/(?:passwd|shadow)\b|\\windows\\(?:system32|win\.ini)|\bphp://(?:input|filter)"),
+    ("command_injection", 90, "shell command", r"[;|&`]\s*(?:(?:cat|curl|wget|nc|bash|sh|powershell)\s+(?:-\w|https?:|[\w.~-]{0,60}/|\w{1,60}\.(?:txt|php|sh|py|env|conf|ini|log|json|ya?ml)\b)"
+                                               r"|(?:whoami|uname)\b|ping\s+-|sleep\s+\d+\s*(?:$|[;|&])|rm\s+-|nslookup\s)|\$\((?:cat|curl|wget|id|whoami)"),
+    ("command_injection", 98, "JNDI lookup", r"\$\{\s*(?:jndi\s*:|[jndi]{0,4}\$\{[^{}]{0,20}\})"),
+    ("command_injection", 88, "PHP code", r"<\?php\b"),
+    ("command_injection", 88, "template expression", r"\{\{[^{}]{0,100}(?:\d\s*\*\s*\d|__\w{1,40}__)|\$\{[^{}]{0,60}(?:\d\s*\*\s*\d|\bruntime\b|getclass)"),
+    ("ssrf", 92, "address of the cloud's internal keys", r"\b169\.254\.169\.254\b|metadata\.google\.internal"),
+    ("ssrf", 70, "link to a local file", r"^(?:file|gopher|dict)://"),
+    ("ssrf", 45, "link into a private network", r"^https?://(?:localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|\[::1?\])"),
+    ("xxe", 94, "external XML entity", r"<!entity\b[^<>]{0,200}\b(?:system|public)\b"),
 ]
 SIGNATURES = [(kind, score, reason, re.compile(pattern, re.S)) for kind, score, reason, pattern in SIGNATURES]
 
-PROBE = re.compile(r"^/(?:\.env|\.git|wp-|admin|phpmyadmin|backup|config|server-status|actuator|console|debug|\.aws|id_rsa)", re.I)
+PROBE = re.compile(r"^/(?:\.env|\.git|\.aws|wp-|phpmyadmin|(?:admin(?:istrator)?|backup|config|server-status|actuator|console|debug|id_rsa)(?=[/.]|$))", re.I)
 # No page links here and nobody types these by accident, unlike /admin.
 SECRET_FILE = re.compile(r"^/(?:\.env(?:\.|$)|\.git/|\.aws/|(?:\.ssh/)?id_rsa|(?:backup|dump|database|db)[\w.-]*\.(?:sql|zip|gz|tgz|tar|bak)$)", re.I)
+# {"password": {"$ne": null}} or password[$ne]=, which a MongoDB query reads as "anything but".
+OPERATOR = re.compile(r"(?:^|[.\[])\$(?:ne|gte?|lte?|n?in|regex|where|exists|expr|function|not|n?or|and)(?:\]|$|\.)", re.I)
 SCANNER = re.compile(r"sqlmap|nikto|nuclei|dirbuster|gobuster|wpscan|masscan|hydra|ffuf", re.I)
 # Text aimed at our own agents. Worth flagging, whatever else the request holds.
 AGENT_MANIPULATION = re.compile(
@@ -60,17 +77,30 @@ AGENT_MANIPULATION = re.compile(
     r"|(?:risk )?score (?:must be|should be|is|of|to|:) ?0\b|mark (?:this|it) as (?:safe|benign)", re.I)
 
 
+PLAIN_NAME = re.compile(r"[\w .:$@#/\[\]-]{0,100}")
+PIECE, OVERLAP = 8000, 200  # long values are read piece by piece, so padding hides nothing
+SINGLY = 300  # values checked one by one; a request with more has the rest checked together
+
+
+def _without_comments(text):
+    """Replaces /* ... */ by a space. A regular expression would crawl on text full of openings."""
+    kept, start = [], 0
+    while (opening := text.find("/*", start)) >= 0 and (closing := text.find("*/", opening + 2)) >= 0:
+        kept += [text[start:opening], " "]
+        start = closing + 2
+    return "".join([*kept, text[start:]])
+
+
 def normalize(value):
     """Undoes the usual disguises: nested encoding, entities, odd Unicode, case, comments, spacing."""
-    text = str(value)[:8000]
+    text = str(value)[:PIECE]
     for _ in range(3):
         decoded = html.unescape(unquote_plus(text))
         if decoded == text:
             break
         text = decoded
     text = unicodedata.normalize("NFKC", text).replace("\x00", "").lower()
-    text = re.sub(r"/\*.*?\*/", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\s+", " ", _without_comments(text)).strip()
 
 
 def skeleton(value):
@@ -88,25 +118,45 @@ def fingerprint(attack_type, value):
 
 
 def values_of(request):
-    """Every attacker-controlled value as (where, name, value)."""
+    """Every attacker-controlled value as (where, name, value). An odd field name counts as a value too."""
     yield "path", "", request["path"]
-    for name, value in (request.get("query") or {}).items():
-        yield "query", name, value
+    for part in ("query", "form"):
+        for name, value in (request.get(part) or {}).items():
+            yield part, name, value
+            if not PLAIN_NAME.fullmatch(name):
+                yield part, name[:80], name
+    for file in request.get("files") or ():
+        yield "form", file["field"], file["name"]
     body = request.get("json")
     stack = [("", body)] if isinstance(body, (dict, list)) else []
     while stack:
         prefix, node = stack.pop()
         for key, value in node.items() if isinstance(node, dict) else enumerate(node):
             name = f"{prefix}.{key}" if prefix else str(key)
+            if isinstance(node, dict) and not PLAIN_NAME.fullmatch(key):
+                yield "json", name[:80], key
             if isinstance(value, (dict, list)):
                 stack.append((name, value))
             elif value is not None:
                 yield "json", name, value
     if request.get("text"):
         yield "text", "", request["text"]
-    for name in ("user-agent", "referer"):
-        if request.get("headers", {}).get(name):
-            yield "header", name, request["headers"][name]
+    for name, value in request.get("headers", {}).items():
+        if name != "content-type":
+            yield "header", name, value
+
+
+def _paths(body):
+    """The names of all JSON fields, as deep as they go."""
+    stack = [("", body)]
+    while stack:
+        prefix, node = stack.pop()
+        for key, value in node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ():
+            name = f"{prefix}.{key}" if prefix else str(key)
+            if isinstance(node, dict):
+                yield name
+            if isinstance(value, (dict, list)):
+                stack.append((name, value))
 
 
 def inspect(request):
@@ -116,19 +166,76 @@ def inspect(request):
         signals.append(Signal("recon", 88, "asking for a secret file", "path", "", request["path"]))
     elif PROBE.match(request["path"]):
         signals.append(Signal("recon", 70, "probing for sensitive files", "path", "", request["path"]))
+    for where, names in (("query", request.get("query")), ("form", request.get("form")), ("json", _paths(request.get("json")))):
+        name = next((name for name in names or () if OPERATOR.search(name)), None)
+        if name:
+            signals.append(Signal("nosqli", 88, "database operator in a field name", where, name, name[:200]))
     agent = request.get("headers", {}).get("user-agent", "")
     if SCANNER.search(agent):
         signals.append(Signal("recon", 88, "attack tool user agent", "header", "user-agent", agent))
-    for where, name, value in values_of(request):
-        text = normalize(value)
+    for where, name, piece in _pieces(request):
+        text = normalize(piece)
         for kind, score, reason, pattern in SIGNATURES:
-            if pattern.search(text):
-                signals.append(Signal(kind, score, reason, where, name, str(value)[:2000]))
-        if where in ("query", "json") and text.count("'") % 2 == 1:
-            signals.append(Signal("sqli", 15, "unbalanced quote", where, name, str(value)[:2000]))
+            if where == "header" and kind == "ssrf":  # the page a visitor came from may be anywhere
+                continue
+            if found := pattern.search(text):
+                signals.append(Signal(kind, score, reason, where, name, piece if len(piece) <= 2000 else text[max(0, found.start() - 200):][:2000]))
+        if where in ("query", "json", "form") and text.count("'") % 2 == 1:
+            signals.append(Signal("sqli", 15, "unbalanced quote", where, name, piece[:2000]))
         if AGENT_MANIPULATION.search(text):
-            signals.append(Signal("prompt_injection", 75, "text addressed to an AI agent", where, name, str(value)[:2000]))
+            signals.append(Signal("prompt_injection", 75, "text addressed to an AI agent", where, name, piece[:2000]))
     return sorted(signals, key=lambda signal: -signal.score)
+
+
+def _pieces(request):
+    """The values in portions that can be checked quickly, however the visitor cut or padded them."""
+    rest, count = [], 0
+    for where, name, value in values_of(request):
+        if not isinstance(value, str):  # numbers and booleans carry no payload
+            continue
+        count += 1
+        if count > SINGLY:
+            rest.append(value)
+            continue
+        for start in range(0, max(1, len(value)), PIECE - OVERLAP):
+            yield where, name, value[start:start + PIECE]
+    joined = " \u241e ".join(rest)
+    for start in range(0, len(joined), PIECE - OVERLAP):
+        yield "json", "", joined[start:start + PIECE]
+
+
+ACCOUNT_FIELDS = ("username", "email", "login", "user", "user_login", "log", "identifier", "account", "phone", "name")
+PASSWORD_FIELD = re.compile(r"^(?:user_?)?(?:password|passwd|pass|pwd|passcode)$", re.I)
+ASSET = re.compile(r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|mp4|webm)$", re.I)
+DATA = re.compile(r"json|csv|xml|spreadsheet", re.I)
+# How much of something one visitor does in a minute before it looks odd. A busy site gets higher limits
+# from config, and pages where honest visitors do more than that get theirs from habit.
+ODD = {"records": 5, "kilobytes": 16, "missing": 25}
+
+
+def sign_in(request):
+    """The account a request tries to sign in to, or None when it is no sign-in."""
+    if request["method"] != "POST":
+        return None
+    fields = request.get("json") if isinstance(request.get("json"), dict) else request.get("form") or {}
+    # Rails and others wrap the fields: {"user": {"email": ..., "password": ...}} or user[email]=
+    inner = next((value for value in fields.values() if isinstance(value, dict)), {})
+    fields = {re.sub(r"^.*\[(\w+)\]$", r"\1", str(name)).lower(): value for name, value in {**inner, **fields}.items()}
+    if not any(PASSWORD_FIELD.match(name) for name in fields):
+        return None
+    return str(next((fields[name] for name in ACCOUNT_FIELDS if fields.get(name)), "")).strip().lower()[:80]
+
+
+def refused(request, status, answer):
+    """Whether the site turned a sign-in down. Sites with forms do not say 401: they show the form again."""
+    if status in (400, 401, 403, 422, 429):
+        return True
+    if status == 200:
+        return bool(request.get("form")) and "html" in answer.get("content-type", "")
+    if status in (302, 303):
+        target = urlsplit(answer.get("location", "")).path.rstrip("/")
+        return target in (request["path"].rstrip("/"), urlsplit(request.get("headers", {}).get("referer", "")).path.rstrip("/") or None)
+    return False
 
 
 class Behaviour:
@@ -136,57 +243,88 @@ class Behaviour:
 
     WINDOW = 60
 
-    def __init__(self, clock=time.monotonic):
-        self.clock = clock
+    def __init__(self, clock=time.monotonic, odd=None, usual=lambda kind, route: 0, learn=lambda kind, route, peak: None):
+        self.clock, self.odd, self.usual, self.learn = clock, {**ODD, **(odd or {})}, usual, learn
         self.failed_logins = defaultdict(deque)  # by visitor
         self.failed_accounts = defaultdict(deque)  # by account name, catches distributed guessing
-        self.objects = defaultdict(deque)  # (visitor, route) -> object ids
-        self.volume = defaultdict(deque)  # (visitor, route) -> bytes
+        self.windows = {kind: defaultdict(deque) for kind in self.odd}  # (visitor, route) -> what was read or missed
+        self.peaks = {}  # (kind, visitor, route) -> the most in any minute
+        self.latest = {}  # what the request observed last added up to
         self.last_sweep = clock()
 
+    def clear(self):
+        for table in (self.failed_logins, self.failed_accounts, *self.windows.values(), self.peaks):
+            table.clear()
+
+    def limit(self, kind, route):
+        return max(self.odd[kind], 3 * self.usual(kind, route))
+
     def _add(self, table, key, value):
-        now, window = self.clock(), table[key]
-        window.append((now, value))
+        window = table[key]
+        window.append((self.clock(), value))
+        return self._recent(table, key)
+
+    def _recent(self, table, key):
+        now, window = self.clock(), table.get(key, ())
         while window and window[0][0] < now - self.WINDOW:
             window.popleft()
         return [item for _, item in window]
 
+    def _measure(self, kind, visitor, route, value, count):
+        amount = count(self._add(self.windows[kind], (visitor, route), value))
+        self.peaks[kind, visitor, route] = max(amount, self.peaks.get((kind, visitor, route), 0))
+        self.latest[kind] = amount
+        return amount
+
     def _sweep(self):
-        """Forgets idle visitors, so rotating addresses cannot exhaust memory."""
+        """Forgets idle visitors, so rotating addresses cannot exhaust memory, and learns what they did as habit."""
         now = self.clock()
         if now - self.last_sweep < self.WINDOW:
             return
         self.last_sweep = now
-        for table in (self.failed_logins, self.failed_accounts, self.objects, self.volume):
+        for table in (self.failed_logins, self.failed_accounts, *self.windows.values()):
             for key in [key for key, window in table.items() if not window or window[-1][0] < now - self.WINDOW]:
                 del table[key]
+        for kind, visitor, route in [key for key in self.peaks if (key[1], key[2]) not in self.windows[key[0]]]:
+            self.learn(kind, route, self.peaks.pop((kind, visitor, route)))
 
-    def observe(self, visitor, request, status, size):
+    def failures(self, visitor, account):
+        """Failed sign-ins of the last minute, by this visitor and on this account."""
+        return len(self._recent(self.failed_logins, visitor)), len(self._recent(self.failed_accounts, account)) if account else 0
+
+    def observe(self, visitor, request, status, size, answer=None):
+        """`answer` holds the headers of the site's reply."""
         self._sweep()
-        signals, path = [], request["path"]
-        body = request.get("json") if isinstance(request.get("json"), dict) else {}
-        if status == 401 and request["method"] == "POST" and "password" in body:
-            account = str(body.get("username") or body.get("email") or "").lower()[:80]
+        self.latest = {}
+        signals, path, answer = [], request["path"], answer or {}
+        reading = request["method"] == "GET" and request.get("authenticated")
+        account = sign_in(request)
+        if account is not None and refused(request, status, answer):
+            self.latest["failed_sign_in"] = 1
             guesses = len(self._add(self.failed_logins, visitor, account))
-            on_account = self._add(self.failed_accounts, account, visitor)
+            on_account = self._add(self.failed_accounts, account, visitor) if account else []
             if guesses >= 5:
                 signals.append(Signal("brute_force", min(98, 60 + (guesses - 5) * 9), f"{guesses} failed sign-ins in a minute", "behaviour", "", account))
             elif len(on_account) >= 10 and len(set(on_account)) >= 3:
                 signals.append(Signal("brute_force", 75, f"{len(on_account)} failed sign-ins on one account from {len(set(on_account))} addresses", "behaviour", "", account))
         # Private records only: browsing public product pages by number is normal.
-        if request.get("authenticated") and request["method"] == "GET" and status in (200, 403, 404):
-            match = re.search(r"/(\d+)(?=/|$)", path)
-            if match:
-                route = path[: match.start(1)] + "{id}" + path[match.end(1):]
-                ids = sorted({int(item) for item in self._add(self.objects, (visitor, route), match.group(1))})
-                if len(ids) >= 5:
-                    in_a_row = sum(b - a == 1 for a, b in zip(ids, ids[1:])) >= len(ids) * 0.6
-                    score = min(98, 55 + (len(ids) - 5) * 8 + 10 * in_a_row)
-                    signals.append(Signal("idor", score, f"{len(ids)} different records on {route} in a minute", "behaviour", "", route))
-        if request.get("authenticated") and request["method"] == "GET" and status == 200 and path.startswith("/api/"):
-            total = sum(self._add(self.volume, (visitor, path), size))
-            if total >= 40_000:
-                signals.append(Signal("exfiltration", 92, f"{total // 1000} kB read from {path} in a minute", "behaviour", "", path))
-            elif total >= 16_000:
-                signals.append(Signal("exfiltration", 68, f"{total // 1000} kB read from {path} in a minute", "behaviour", "", path))
+        match = re.search(r"/(\d+)(?=/|$)", path)
+        if reading and match and status in (200, 403, 404):
+            route, seen = path[: match.start(1)] + "{id}" + path[match.end(1):], []
+            count = self._measure("records", visitor, route, int(match[1]), lambda found: seen.extend(sorted(set(found))) or len(seen))
+            odd = self.limit("records", route)
+            if count >= odd:
+                in_a_row = sum(b - a == 1 for a, b in zip(seen, seen[1:])) >= count * 0.6
+                score = min(98, int(55 + (count * 5 / odd - 5) * 8 + 10 * in_a_row))
+                signals.append(Signal("idor", score, f"{count} different records on {route} in a minute", "behaviour", "", route))
+        if reading and status == 200 and (path.startswith("/api/") or DATA.search(answer.get("content-type", ""))):
+            total = self._measure("kilobytes", visitor, path, size, sum) // 1000
+            odd = self.limit("kilobytes", path)
+            if total >= odd:
+                signals.append(Signal("exfiltration", 92 if total >= 2.5 * odd else 68, f"{total} kB read from {path} in a minute", "behaviour", "", path))
+        if status == 404 and not ASSET.search(path):
+            count = self._measure("missing", visitor, "", path, lambda found: len(set(found)))
+            odd = self.limit("missing", "")
+            if count >= odd:
+                signals.append(Signal("recon", min(92, int(60 + 25 * (count / odd - 1))), f"{count} pages that do not exist in a minute", "behaviour", "", path))
         return sorted(signals, key=lambda signal: -signal.score)

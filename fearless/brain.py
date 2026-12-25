@@ -1,4 +1,6 @@
-"""Turns events into incidents and walks each incident from alert to verified patch."""
+"""Turns events into incidents and walks each incident from alert to verified fix.
+
+The fix is a patch of the code where the code is known, and a rule in front of the site where it is not."""
 import asyncio
 import json
 import logging
@@ -7,7 +9,9 @@ import time
 
 from . import config, reports, sandbox, source
 from .agents import NAMES, Investigator, Sentinel, Surgeon
-from .detect import Signal, normalize, skeleton
+from .capture import route_shape
+from .detect import Signal, skeleton
+from .policy import FIELDS
 
 log = logging.getLogger("fearless.brain")
 PATCHABLE = {"sqli", "xss", "idor", "brute_force", "exfiltration"}
@@ -21,14 +25,28 @@ class Conflict(Exception):
 
 
 class Brain:
-    def __init__(self, live, gateway, memory, store, llm):
-        self.live, self.gateway, self.memory, self.store = live, gateway, memory, store
+    def __init__(self, live, gateway, memory, store, llm, policy=None):
+        self.live, self.gateway, self.memory, self.store, self.policy = live, gateway, memory, store, policy
         self.sentinel, self.investigator, self.surgeon = Sentinel(llm), Investigator(llm), Surgeon(llm)
         self.llm = llm
         self.tasks = set()
         self.cleared = set()  # shapes the Investigator found harmless
         self.clean_seen = 0
         self.deploying = asyncio.Lock()
+        self.news = lambda incident, what: None  # told about what a person should know, see alerts.py
+
+    @property
+    def observing(self):
+        return self.policy is not None and self.policy.observing
+
+    @property
+    def remote(self):
+        return self.live is not None and self.live.remote
+
+    def _fixable(self, incident):
+        if self.remote:
+            return bool(incident["injection"]) or incident["attack_type"] in BEHAVIOURAL
+        return incident["attack_type"] in PATCHABLE
 
     def _spawn(self, work, incident=None):
         async def guarded():
@@ -59,15 +77,17 @@ class Brain:
     def shape_of(self, event):
         request = event["request"]
         values = {name: skeleton(value) for name, value in (request.get("query") or {}).items()}
-        body = request.get("json")
+        body = request.get("json") or request.get("form") or request.get("text")
         return json.dumps([request["method"], self.route_of(request), values, skeleton(json.dumps(body)) if body else ""])
 
     def route_of(self, request):
         handler = source.find_handler(self.live.source, request["method"], request["path"])
-        return handler.route if handler else request["path"][:120]
+        return handler.route if handler else route_shape(request["path"])
 
     async def handle(self, event):
         self.store.add_traffic(event)
+        if self.policy and event["route"] == "app" and event["score"] < config.REVIEW_AT:
+            self.policy.habits.see(event["request"])
         if event["score"] >= config.INVESTIGATE_AT or event["memory"]:
             self._alert(event)
         elif event["score"] >= config.REVIEW_AT:
@@ -105,23 +125,32 @@ class Brain:
         if known:
             self._attach(known, event, actor)
             return
-        certain = event["route"] == "decoy"
+        certain = event["route"] == "decoy" or bool(event.get("would_stop"))
         incident = self.store.new_incident(
             attack_type=kind, title=NAMES.get(kind, kind), method=request["method"], route=route, path=request["path"], score=event["score"],
             status="investigating", certain=certain, actors=[actor], count=1, signals=event["signals"][:4], requests=self._evidence(kind, event),
-            injection={"where": top["where"], "name": top["name"]} if top["where"] in ("query", "json") else None,
+            injection={"where": top["where"], "name": top["name"]} if top["where"] in FIELDS else None,
+            spot={"where": top["where"], "name": top["name"]},
             shape=self.shape_of(event), verdict=None, patch=None, memory_hits=0, model_only=model_only,
         )
         self.store.save(incident, f"{top['reason']} from {event['ip']}, risk score {event['score']}", f"Sentinel ({engine})")
-        if top["where"] in ("query", "json") and certain:
+        if top["where"] in FIELDS and certain:
             self._learn(incident, top)
         if certain:
-            self.store.save(incident, f"{event['ip']} now sees the decoy instead of the real site", "Gateway")
-            # The visitor is contained, so the fix need not wait for the full story.
-            if kind in PATCHABLE:
+            self.store.save(incident, self._consequence(event), "Gateway")
+            self.news(incident, "attack")
+            # The evidence is conclusive, so the fix need not wait for the full story.
+            if self._fixable(incident):
                 incident["status"] = "patching"
                 self._spawn(self._operate(incident), incident)
         self._spawn(self._investigate(incident), incident)
+
+    def _consequence(self, event):
+        if event.get("would_stop"):
+            return f"Observe mode: {event['ip']} still reaches the real site. In protect mode this request would have been stopped."
+        if not self.remote:
+            return f"{event['ip']} now sees the decoy instead of the real site"
+        return f"{event['ip']} is locked out for {config.QUARANTINE_SECONDS // 60} minutes" if event["diverted"] else "Stopped before it reached the site"
 
     def _attach(self, incident, event, actor):
         incident["count"] += 1
@@ -136,12 +165,14 @@ class Brain:
         if event["request"] not in incident["requests"]:
             incident["requests"] = [*incident["requests"], event["request"]][-12:]
         top = event["signals"][0]
-        if event["route"] == "decoy" and top["where"] in ("query", "json"):
+        stopped = event["route"] == "decoy" or event.get("would_stop")
+        if stopped and top["where"] in FIELDS:
             self._learn(incident, top)
-        if event["diverted"] and not incident["certain"]:
+        if stopped and not incident["certain"]:
             incident["certain"] = True
-            note = note or f"{event['ip']} now sees the decoy instead of the real site"
-            if incident["attack_type"] in PATCHABLE and incident["status"] in ("investigating", "watching"):
+            note = note or self._consequence(event)
+            self.news(incident, "attack")
+            if self._fixable(incident) and incident["status"] in ("investigating", "watching"):
                 incident["status"] = "patching"
                 self._spawn(self._operate(incident), incident)
             # The first verdict was based on less. It must not contradict what happened since.
@@ -169,10 +200,10 @@ class Brain:
         clients = {actor["client"] for actor in incident["actors"]}
         recent = [event for event in self.store.history if event["at"] > time.time() - 900]
         mine = [event for event in recent if event["ip"] in ips]
-        start = mine[0]["at"] if mine else 0
+        start, people = mine[0]["at"] if mine else 0, {}  # a model needs no addresses to tell visitors apart
         steps = [{
-            "second": round(event["at"] - start, 1), "ip": event["ip"], "method": event["request"]["method"], "path": event["request"]["path"],
-            "input": json.dumps(event["request"].get("query") or event["request"].get("json") or "")[:200], "status": event["status"],
+            "second": round(event["at"] - start, 1), "visitor": people.setdefault(event["ip"], len(people) + 1), "method": event["request"]["method"], "path": event["request"]["path"],
+            "input": json.dumps(next((event["request"][part] for part in (*FIELDS, "text") if event["request"].get(part)), ""))[:200], "status": event["status"],
             "finding": event["signals"][0]["attack_type"] if event["signals"] and event["score"] >= config.REVIEW_AT else None,
         } for event in mine]
         # Generic browsers are shared by many people, so this is context for the analyst, not proof.
@@ -208,16 +239,24 @@ class Brain:
                     return
                 incident["model_only"] = False
                 self.store.save(incident, "Replaying the request in the sandbox did real damage", "Sandbox")
-            for actor in incident["actors"]:
-                self.gateway.quarantine.add(actor["ip"], actor["client"], actor["session"])
-                self.gateway.honeypot.expect(actor["ip"], incident["path"], incident["attack_type"])
-            if incident["injection"]:
-                self._learn(incident, incident["signals"][0])
-            incident["status"] = "patching" if incident["attack_type"] in PATCHABLE else "contained"
-            self.store.save(incident, "Visitor moved to the decoy", "Gateway")
+            if self.remote or self.observing:
+                # On a real site likely is not enough to lock a customer out. A person can, or a rule once it is approved.
+                incident["status"] = "patching" if self._fixable(incident) else "watching"
+                self.store.save(incident, "Probably an attack, but not proven. The visitor stays on the real site.", "Gateway")
+            else:
+                self._lock_out(incident)
+                incident["status"] = "patching" if self._fixable(incident) else "contained"
+                self.store.save(incident, "Visitor moved to the decoy", "Gateway")
             if incident["status"] == "patching":
                 self._spawn(self._operate(incident), incident)
         reports.export(incident)
+
+    def _lock_out(self, incident):
+        for actor in incident["actors"]:
+            self.gateway.quarantine.add(actor["ip"], actor["client"], actor["session"])
+            self.gateway.honeypot.expect(actor["ip"], incident["path"], incident["attack_type"])
+        if incident["injection"]:
+            self._learn(incident, incident["signals"][0])
 
     async def _proven(self, incident):
         """A model can be wrong or be fooled, so its word alone never moves a visitor. Real damage in the sandbox does.
@@ -225,7 +264,7 @@ class Brain:
         Only attacks carried by the request itself can be proven this way. Reading an order is harmless or not
         depending on who asks, which a replay cannot tell.
         """
-        plan = self.plan(incident, self.live.source) if incident["attack_type"] in ("sqli", "xss") else None
+        plan = self.plan(incident, self.live.source) if incident["attack_type"] in ("sqli", "xss") and self.live.source else None
         if plan is None:
             return False
         try:
@@ -266,6 +305,9 @@ class Brain:
 
     async def _operate(self, incident):
         note = lambda text: self.store.save(incident, text, "Surgeon")
+        if self.remote:
+            await self._write_rule(incident, note)
+            return
         code = self.live.source
         plan = self.plan(incident, code)
         if plan is None:
@@ -278,8 +320,29 @@ class Brain:
             incident["patch"] = {**result, "case": plan["case"]}
             incident["status"] = "patch_ready"
             note(f"Patch verified on attempt {result['attempts']}. Waiting for a human to approve it.")
+            self.news(incident, "decision")
         else:
             incident["status"] = {"not_vulnerable": "contained", "unverified": "needs_attention", "failed": "needs_attention"}[result["status"]]
+            note(result["reason"])
+        reports.export(incident)
+
+    async def _write_rule(self, incident, note):
+        """The site's code is out of reach, so the hole is closed in front of it."""
+        note("Writing a rule and testing it against the recorded attack and the honest requests of this page")
+        result = await asyncio.to_thread(self.policy.propose, incident, list(self.store.history))
+        if "rule" in result:
+            rule = result["rule"]
+            incident["patch"] = {
+                "kind": "rule", "rule": rule, "engine": "rules", "attempts": 1, "steps": result["steps"], "damage": NAMES[incident["attack_type"]],
+                "explanation": f"New rule: {rule['title']}." + (f" Only {result['honest']} honest requests of this page are known so far, so watch its hits."
+                                                                 if result["thin"] else ""),
+                "diff": json.dumps({key: rule[key] for key in ("id", "kind", "title", "method", "route", "where", "name", "allow", "most") if rule.get(key)}, indent=2),
+            }
+            incident["status"] = "patch_ready"
+            note("Rule verified. Waiting for a human to approve it.")
+            self.news(incident, "decision")
+        else:
+            incident["status"] = "needs_attention"
             note(result["reason"])
         reports.export(incident)
 
@@ -292,10 +355,16 @@ class Brain:
             raise Conflict(f"{incident_id} is {incident['status'].replace('_', ' ')}")
         return incident
 
-    async def approve(self, incident_id):
+    async def approve(self, incident_id, who="Human"):
         """Deploys a verified patch. If the code moved on since, the patch is tested again first."""
         async with self.deploying:
             incident = self._get(incident_id, "patch_ready")
+            if incident["patch"].get("kind") == "rule":
+                self.policy.add(incident["patch"]["rule"], who)
+                incident["status"] = "shielded"
+                self.store.save(incident, "Rule approved" + (". It takes effect in protect mode." if self.observing else " and in force"), who)
+                reports.export(incident)
+                return incident
             patch, code = incident["patch"], self.live.source
             handler = source.handler_named(code, patch["handler"])
             if handler is None or handler.source != patch["base_function"]:
@@ -311,7 +380,8 @@ class Brain:
                 patch.update(steps=verdict["steps"], patched_source=patched, diff=source.unified_diff(code, patched))
             await self.live.deploy(patched)
             incident["status"] = "patched"
-            self.store.save(incident, f"Approved and live as version {self.live.version}, without downtime", "Human")
+            self.store.save(incident, f"Approved and live as version {self.live.version}, without downtime", who)
+            self.store.audit(who, f"deployed the patch of {incident_id}", incident["title"])
             (config.DATA / "deployed_app.py").write_text(patched, encoding="utf-8")
             reports.export(incident)
             for other in self.store.incidents.values():
@@ -324,29 +394,42 @@ class Brain:
         self.store.save(incident, "The function changed. Writing this patch again on top of the current code.", "Surgeon")
         self._spawn(self._operate(incident), incident)
 
-    def reject(self, incident_id):
+    def reject(self, incident_id, who="Human"):
         incident = self._get(incident_id, "patch_ready")
         incident["status"] = "needs_attention"
-        self.store.save(incident, "Patch rejected", "Human")
+        self.store.save(incident, "Fix rejected", who)
+        self.store.audit(who, f"rejected the fix of {incident_id}", incident["title"])
         return incident
 
-    def retry(self, incident_id):
+    def retry(self, incident_id, who="Human"):
         incident = self._get(incident_id, "needs_attention", "watching")
-        if incident["attack_type"] not in PATCHABLE:
-            raise Conflict("There is no code to patch for this kind of attack")
+        if not self._fixable(incident):
+            raise Conflict("There is nothing to fix for this kind of attack")
         incident["status"] = "patching"
-        self.store.save(incident, "New patch requested", "Human")
+        self.store.save(incident, "New fix requested", who)
         self._spawn(self._operate(incident), incident)
         return incident
 
-    def dismiss(self, incident_id):
-        """A human calls it a false alarm: visitors go back to the real site."""
-        incident = self._get(incident_id, "watching", "contained", "needs_attention", "patch_ready")
+    def block(self, incident_id, who="Human"):
+        """A human is sure enough to lock the visitors out."""
+        incident = self._get(incident_id, "watching", "needs_attention", "patch_ready")
+        self._lock_out(incident)
+        if incident["status"] == "watching":
+            incident["status"] = "contained"
+        self.store.save(incident, f"Its visitors are locked out for {config.QUARANTINE_SECONDS // 60} minutes", who)
+        self.store.audit(who, f"locked out the visitors of {incident_id}", ", ".join(sorted({actor["ip"] for actor in incident["actors"]})))
+        return incident
+
+    def dismiss(self, incident_id, who="Human", whole_field=False):
+        """A human calls it a false alarm: visitors go back to the real site, and the same wording passes from now on."""
+        incident = self._get(incident_id, "watching", "contained", "needs_attention", "patch_ready", "dismissed")
         incident["status"] = "dismissed"
         self.cleared.add(incident["shape"])
         for actor in incident["actors"]:
-            self.gateway.quarantine.release(actor["ip"])
-        self.store.save(incident, "Marked as a false alarm. Its visitors are back on the real site.", "Human")
+            self.gateway.quarantine.release(actor["ip"], [actor["session"]] if actor["session"] else ())
+        self.memory.forget(incident_id)
+        rule = self.policy.excuse(incident, who, whole_field)
+        self.store.save(incident, "Marked as a false alarm. Its visitors are back on the real site." + (f" {rule['title']} ({rule['id']})." if rule else ""), who)
         return incident
 
     def health(self):
@@ -360,6 +443,8 @@ class Brain:
             count = sum(item["status"] in statuses for item in items)
             if count:
                 reasons.append({"points": -min(60, weight * count), "why": f"{count} {one if count == 1 else many}"})
+        if self.remote and not self.gateway.site_up:
+            reasons.append({"points": -40, "why": "the site does not answer"})
         minute = [event for event in self.store.traffic if event["at"] > time.time() - 60]
         hostile = sum(event["route"] == "decoy" or event["score"] >= config.INVESTIGATE_AT for event in minute)
         if hostile:

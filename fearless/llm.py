@@ -77,10 +77,19 @@ class UnitBudget:
                 turn.set_result(None)
 
 
+EMAIL = re.compile(r"[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,4}")
+LONG_NUMBER = re.compile(r"(?<![\w.])\+?\d(?:[ -]?\d){8,18}(?![\w.])")  # cards, phones, accounts
+
+
+def without_personal_data(text):
+    """The model judges the form of a request. Whose address or card is in it does not matter to it."""
+    return LONG_NUMBER.sub("[number]", EMAIL.sub("[email]", text))
+
+
 def quote_untrusted(data):
     """Wraps attacker-written text in a delimiter the attacker cannot guess or close."""
     tag = "evidence-" + secrets.token_hex(6)
-    return f"<{tag}>\n{json.dumps(data, ensure_ascii=True, indent=1)}\n</{tag}>"
+    return f"<{tag}>\n{without_personal_data(json.dumps(data, ensure_ascii=True, indent=1))}\n</{tag}>"
 
 
 UNTRUSTED_NOTICE = (
@@ -104,8 +113,11 @@ def parse_json(text):
 
 
 class ModelClient:
-    def __init__(self, transport=None):
-        self.enabled = bool(config.LLM_API_KEY)
+    def __init__(self, transport=None, store=None):
+        self.allowed = bool(config.MODELS_SEE_TRAFFIC)
+        self.enabled = bool(config.LLM_API_KEY) and self.allowed
+        self.store = store
+        self.today, self.used = store.get("llm_calls", ["", 0]) if store else ["", 0]
         self.budget = UnitBudget(config.LLM_UNITS)
         self.stats = defaultdict(lambda: {"calls": 0, "errors": 0, "tokens": 0, "seconds": 0.0, "cost": 0.0})
         self.last_error = ""
@@ -127,6 +139,7 @@ class ModelClient:
         until, why = self.paused.get(agent, (0, ""))
         if time.monotonic() < until:  # so a flood of events does not queue for an account that cannot pay
             raise LLMError(why)
+        self._count_the_day()
         stats, started = self.stats[agent], time.monotonic()
         stats["calls"] += 1
         try:
@@ -148,6 +161,17 @@ class ModelClient:
             raise LLMError(self.last_error) from error
         finally:
             stats["seconds"] += time.monotonic() - started
+
+    def _count_the_day(self):
+        today = time.strftime("%Y-%m-%d")
+        if today != self.today:
+            self.today, self.used = today, 0
+        if 0 < config.LLM_PER_DAY <= self.used:
+            self.last_error = f"The limit of {config.LLM_PER_DAY} model calls a day is reached. The agents use rules until tomorrow."
+            raise LLMError(self.last_error)
+        self.used += 1
+        if self.store:
+            self.store.put("llm_calls", [self.today, self.used])
 
     async def _chat(self, stats, model, units, system, user, max_tokens, temperature, timeout, think):
         payload = {

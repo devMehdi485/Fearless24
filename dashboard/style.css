@@ -29,6 +29,14 @@ header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; ju
 .brand { display: flex; align-items: center; gap: 12px; }
 #engines { display: flex; flex-wrap: wrap; gap: 4px 20px; font-size: 13px; color: var(--ink-2); }
 #engines b { color: var(--ink); font-weight: 500; }
+.account { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.segmented { display: inline-flex; border: 1px solid var(--axis); border-radius: 6px; overflow: hidden; }
+.segmented button { border: 0; border-radius: 0; background: none; }
+.segmented button[aria-pressed="true"] { background: var(--ink); color: var(--page); font-weight: 600; opacity: 1; }
+.notices { display: grid; gap: 8px; }
+.notices:empty { display: none; }
+.notices .pill { white-space: normal; }
+.notices li { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px; }
 main { display: grid; gap: 16px; padding: 16px 24px 40px; max-width: 1600px; margin: 0 auto; }
 .card { position: relative; min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
 .card-head { display: flex; flex-wrap: wrap; gap: 4px 16px; justify-content: space-between; align-items: baseline; }
@@ -81,6 +89,20 @@ button:focus-visible, a:focus-visible, summary:focus-visible, .incidents button:
 button:disabled { opacity: 0.5; cursor: default; }
 button.primary { background: #1b64be; border-color: #1b64be; color: #fff; font-weight: 600; }
 button.plain { background: none; }
+
+input { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 6px 10px; min-width: 0; }
+input:focus-visible { outline: 2px solid var(--app); outline-offset: 1px; }
+.lookup { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; color: var(--ink-2); }
+.lookup input { flex: 0 1 180px; }
+#found { margin-top: 8px; max-height: 260px; }
+dialog { margin: auto; width: min(360px, calc(100vw - 32px)); background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 24px; }
+dialog::backdrop { background: var(--page); }
+dialog form, dialog label { display: grid; gap: 4px; }
+dialog form { gap: 14px; }
+dialog h2 { font-size: 18px; }
+#sign-in-error:empty { display: none; }
+td .actions { margin: 0; flex-wrap: nowrap; }
+td button { padding: 2px 8px; white-space: nowrap; }
 
 .work { display: grid; gap: 16px; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); align-items: start; }
 .incidents { display: grid; gap: 4px; margin: 8px -8px -8px; max-height: 760px; overflow: auto; }
