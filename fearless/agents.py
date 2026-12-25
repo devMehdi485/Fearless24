@@ -18,11 +18,11 @@ from .llm import LLMError, ThoughtTooLong, UNTRUSTED_NOTICE, parse_json, quote_u
 
 log = logging.getLogger("fearless.agents")
 
-ATTACK_TYPES = ["sqli", "xss", "idor", "brute_force", "exfiltration", "path_traversal", "command_injection", "recon",
+ATTACK_TYPES = ["sqli", "xss", "idor", "brute_force", "exfiltration", "path_traversal", "command_injection", "auth_bypass", "credential_stuffing", "recon",
                 "prompt_injection", "nosqli", "ssrf", "xxe", "other"]
 NAMES = {
     "sqli": "SQL injection", "xss": "Cross-site scripting", "idor": "Access to other people's records (IDOR)",
-    "brute_force": "Password guessing", "exfiltration": "Bulk data theft", "path_traversal": "Path traversal",
+    "brute_force": "Password guessing", "credential_stuffing": "Stolen password lists (credential stuffing)", "auth_bypass": "Getting around the access check", "exfiltration": "Bulk data theft", "path_traversal": "Path traversal",
     "command_injection": "Command injection", "recon": "Probing for weak spots", "honeytoken": "Use of stolen decoy data",
     "prompt_injection": "Manipulation of the AI agents", "nosqli": "NoSQL injection", "ssrf": "Request forgery through the server",
     "xxe": "XML entity injection", "other": "Suspicious request",
@@ -105,7 +105,7 @@ class Investigator:
         '"kill_chain": [{"stage": "Reconnaissance|Weaponization|Exploitation|Credential access|Collection|Exfiltration", '
         '"evidence": "what was seen"}]}'
     )
-    STAGES = {"recon": "Reconnaissance", "brute_force": "Credential access", "idor": "Collection", "exfiltration": "Exfiltration",
+    STAGES = {"recon": "Reconnaissance", "brute_force": "Credential access", "credential_stuffing": "Credential access", "idor": "Collection", "exfiltration": "Exfiltration",
               "honeytoken": "Credential access"}
 
     def __init__(self, llm):
@@ -149,6 +149,8 @@ class Investigator:
                               "evidence": f"{NAMES.get(kind, kind)} on {step['method']} {step['path']}"[:300]})
         repeated = sum(1 for step in history if step.get("finding") == incident["attack_type"])
         confidence = min(99, incident["score"] + 5 * (len(kinds) - 1) + 3 * (repeated - 1) + (5 if sightings else 0))
+        if (incident.get("proof") or {}).get("verdict") == "proven":
+            confidence = max(confidence, 98)
         malicious = confidence >= 70
         reasons = "; ".join(dict.fromkeys(signal["reason"] for signal in incident["signals"]))
         summary = (
@@ -184,6 +186,13 @@ class Surgeon:
         "brute_force": "Sign-in accepts unlimited guesses. Refuse with HTTP 429 after 5 failed attempts per account within 60 seconds, "
                        "counted in process memory. Two typos followed by the right password must still work.",
         "exfiltration": "Any signed-in user can list all customers. Only the admin role may; others get 403. Cap the page size.",
+        "credential_stuffing": "Sign-in accepts a list of stolen accounts from one address. The gateway in front names the visitor in the X-Forwarded-For "
+                               "header: add the parameter x_forwarded_for: str = Header(default=\"\") and answer HTTP 429 after 15 failed attempts from one address "
+                               "within 60 seconds, counted in process memory. An empty header is not limited. Keep every existing throttle.",
+        "path_traversal": "Attacker text becomes part of a file path. Accept only a plain file name without any slash, and answer 404 otherwise.",
+        "command_injection": "Attacker text becomes part of a shell command. Pass it through shlex.quote together with the text it is joined to, and take the quotes around it away.",
+        "prompt_injection": "The visitor's text is pasted into the instructions of a language model, which then obeys it. Pass it as the separate data argument of the model call.",
+        "auth_bypass": "The access check believes what the request claims about its sender. Decide by the signed-in user alone and keep the parameter unused.",
     }
 
     def __init__(self, llm):

@@ -27,7 +27,8 @@ SHAPES = [
 ]
 # From how weak a sign on a rule refuses a field, from strict to loose.
 SIGNS = [(config.REVIEW_AT, "at the first sign of this attack"), (35, "at a clear sign of this attack"), (config.INVESTIGATE_AT, "when it probably carries this attack")]
-MEASURES = {"brute_force": "failed sign-ins", "idor": "records", "exfiltration": "kilobytes"}
+SIGN_INS = ("brute_force", "credential_stuffing")
+MEASURES = {**dict.fromkeys(SIGN_INS, "failed sign-ins"), "idor": "records", "exfiltration": "kilobytes"}
 
 
 class Habits:
@@ -162,7 +163,8 @@ class Policy:
 
     def limit(self, kind, captured):
         """The approved limit per minute for this page, or None."""
-        return next((rule for rule in self._on("limit", captured) if rule["attack_type"] == kind), None)
+        kinds = SIGN_INS if kind in SIGN_INS else (kind,)
+        return min((rule for rule in self._on("limit", captured) if rule["attack_type"] in kinds), key=lambda rule: rule["most"], default=None)
 
     # --- writing rules ------------------------------------------------------------------
     def _rule(self, **fields):
@@ -235,12 +237,12 @@ class Policy:
             for mine in visitors.values():
                 for start in mine:
                     window = [event for event in mine if start["at"] <= event["at"] < start["at"] + 60]
-                    most = max(most, sum(event.get("failed_sign_in", False) for event in window) if kind == "brute_force" else
+                    most = max(most, sum(event.get("failed_sign_in", False) for event in window) if kind in SIGN_INS else
                                len({event["request"]["path"] for event in window}) if kind == "idor" else math.ceil(sum(event["size"] for event in window) / 1000))
             return most
 
         usual, attack = busiest(honest), busiest(event for event in same_page if (event["ip"], event["client"]) in actors)
-        most = max(5 if kind == "brute_force" else 3, 2 * usual)
+        most = max(5 if kind in SIGN_INS else 3, 2 * usual)
         rule = self._rule(kind="limit", most=most, title=f"at most {most} {unit} a minute for one visitor "
                                                          f"on {common['method']} {common['route']}", **common)
         steps = [
@@ -269,10 +271,11 @@ class Policy:
 
     def excuse(self, incident, who, whole_field=False):
         """Remembers a false alarm. For a whole field only signed-in visitors are excused, such as the editors of a site."""
-        spot = incident.get("spot")
+        # An incident may hold several people's texts. Excused is the one on the screen, which is the latest.
+        signals = [signal for signal in incident.get("latest") or incident["signals"] if signal["attack_type"] == incident["attack_type"]]
+        spot, value = ({"where": signals[0]["where"], "name": signals[0]["name"]}, signals[0]["value"]) if signals else (None, "")
         if not spot or spot["where"] == "behaviour":
             return None
-        value = next((signal["value"] for signal in incident["signals"] if signal["name"] == spot["name"]), "")
         where = f"in {spot['name'] or 'the text'} on {incident['method']} {route_shape(incident['path'])}"
         return self.add(self._rule(
             kind="exception", attack_type=incident["attack_type"], incident=incident["id"], method=incident["method"], route=route_shape(incident["path"]),

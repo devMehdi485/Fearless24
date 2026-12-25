@@ -19,6 +19,7 @@ from .honeypot import Honeypot
 from .llm import ModelClient
 from .memory import ImmuneMemory
 from .policy import Habits, Policy
+from .proof import Prover
 from .store import Store
 from .targets import LiveApp, RemoteSite
 
@@ -44,6 +45,7 @@ class System:
         if config.PROTECT_URL:
             self.live = RemoteSite(config.PROTECT_URL)
         else:
+            await sandbox.sweep()
             original = self._demo_shop()
         self.policy, self.alerts = Policy(self.store), Alerts()
         self.llm = llm or ModelClient(store=self.store)
@@ -51,7 +53,8 @@ class System:
         self.bus = await event_bus.connect(config.REDIS_URL)
         self.honeypot = Honeypot(self.llm, self.live_db)
         await asyncio.gather(self.live.start(), self.honeypot.start(original))
-        self.gateway = Gateway(self.live, self.honeypot, self.memory, self.bus, self.policy)
+        self.prover = Prover(original, self.honeypot.ordinary) if original else None
+        self.gateway = Gateway(self.live, self.honeypot, self.memory, self.bus, self.policy, self.prover)
         self.brain = Brain(self.live, self.gateway, self.memory, self.store, self.llm, self.policy)
         self.brain.news = self.alerts.incident
         self.background = [asyncio.create_task(item) for item in (
@@ -65,7 +68,7 @@ class System:
         # Approved patches survive a restart. The original in target_app/ is never modified.
         deployed = config.DATA / "deployed_app.py"
         original = ORIGINAL.read_text(encoding="utf-8")
-        self.live = LiveApp(deployed.read_text(encoding="utf-8") if deployed.exists() else original, self.live_db)
+        self.live = LiveApp(deployed.read_text(encoding="utf-8") if deployed.exists() else original, self.live_db, seed.files("nova-supplier-demo"))
         if deployed.exists():  # count on from where the last run stopped
             self.live.version += sum(item["status"] == "patched" for item in self.store.incidents.values())
         return original
@@ -102,6 +105,7 @@ class System:
         while True:
             try:
                 await sandbox.prepare()
+                sandbox.judges().keep(config.WARM_SANDBOXES)
                 self.sandbox_state = {"ready": True, "detail": "Docker, no network, read-only"}
             except sandbox.SandboxUnavailable as error:
                 self.sandbox_state = {"ready": False, "detail": str(error)}
@@ -117,6 +121,8 @@ class System:
         self.brain.cleared.clear()
         self.brain.sentinel.seen.clear()
         self.gateway.quarantine.until.clear()
+        self.gateway.strikes.clear()
+        self.prover.forget()
         self.gateway.behaviour.clear()
         self.policy.rules.clear()
         self.policy.habits = Habits()
@@ -135,6 +141,7 @@ class System:
         await asyncio.gather(*self.background, return_exceptions=True)
         await self.brain.close()
         await self.bus.close()
+        await sandbox.judges().close()
         await asyncio.gather(self.live.stop(), self.honeypot.stop())
         await self.gateway.close()
         await self.llm.close()

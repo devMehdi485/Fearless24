@@ -14,8 +14,9 @@ from .detect import Signal, skeleton
 from .policy import FIELDS
 
 log = logging.getLogger("fearless.brain")
-PATCHABLE = {"sqli", "xss", "idor", "brute_force", "exfiltration"}
-BEHAVIOURAL = {"idor", "brute_force", "exfiltration"}
+REPLAYABLE = {"sqli", "xss", "path_traversal", "command_injection", "prompt_injection", "auth_bypass"}  # carried by the request itself
+BEHAVIOURAL = {"idor", "brute_force", "credential_stuffing", "exfiltration"}
+PATCHABLE = REPLAYABLE | BEHAVIOURAL
 PATROL_EVERY = 50  # with a model available, Sentinel also samples clean traffic
 DISMISS_AT = 75  # how sure the Investigator must be to close an alert, because that silences the next ones like it
 
@@ -125,11 +126,13 @@ class Brain:
         if known:
             self._attach(known, event, actor)
             return
-        certain = event["route"] == "decoy" or bool(event.get("would_stop"))
+        proof = event.get("proof") or {}
+        certain = event["route"] == "decoy" and proof.get("verdict", "proven") == "proven" or bool(event.get("would_stop"))
         incident = self.store.new_incident(
             attack_type=kind, title=NAMES.get(kind, kind), method=request["method"], route=route, path=request["path"], score=event["score"],
             status="investigating", certain=certain, actors=[actor], count=1, signals=event["signals"][:4], requests=self._evidence(kind, event),
-            injection={"where": top["where"], "name": top["name"]} if top["where"] in FIELDS else None,
+            injection={"where": top["where"], "name": top["name"]} if top["where"] in FIELDS or kind == "auth_bypass" and top["where"] == "header" else None,
+            proof=proof or None, stopped=event["route"] == "decoy",
             spot={"where": top["where"], "name": top["name"]},
             shape=self.shape_of(event), verdict=None, patch=None, memory_hits=0, model_only=model_only,
         )
@@ -149,7 +152,9 @@ class Brain:
         if event.get("would_stop"):
             return f"Observe mode: {event['ip']} still reaches the real site. In protect mode this request would have been stopped."
         if not self.remote:
-            return f"{event['ip']} now sees the decoy instead of the real site"
+            proof = event.get("proof")
+            return (f"Proven before the visitor was moved ({proof['how']}{', %.1f s' % proof['seconds'] if proof['seconds'] else ''}): {proof['reason']}. " if proof else "") + (
+                f"{event['ip']} now sees the decoy instead of the real site")
         return f"{event['ip']} is locked out for {config.QUARANTINE_SECONDS // 60} minutes" if event["diverted"] else "Stopped before it reached the site"
 
     def _attach(self, incident, event, actor):
@@ -164,10 +169,16 @@ class Brain:
                 note += f", recognised by immune memory ({event['memory']['match']} match) without any model"
         if event["request"] not in incident["requests"]:
             incident["requests"] = [*incident["requests"], event["request"]][-12:]
-        top = event["signals"][0]
-        stopped = event["route"] == "decoy" or event.get("would_stop")
+        incident["latest"] = event["signals"][:4]  # belongs to the request that the console shows
+        top, proof = event["signals"][0], event.get("proof") or {}
+        incident["stopped"] = incident.get("stopped") or event["route"] == "decoy"
+        stopped = event["route"] == "decoy" and proof.get("verdict", "proven") == "proven" or event.get("would_stop")
+        if proof.get("verdict") == "proven" and (incident.get("proof") or {}).get("verdict") != "proven":
+            incident["proof"] = proof
         if stopped and top["where"] in FIELDS:
             self._learn(incident, top)
+        if incident["stopped"] and not stopped and incident["status"] == "watching" and not self._fixable(incident):
+            incident["status"], note = "contained", note or "Answered with invented data. The visitor stays on the real site, because asking alone does no harm."
         if stopped and not incident["certain"]:
             incident["certain"] = True
             note = note or self._consequence(event)
@@ -233,11 +244,17 @@ class Brain:
                 incident["status"] = "watching"
                 self.store.save(incident, "Not enough evidence to act. The visitor is still on the real site.", "Investigator")
                 return
-            if incident.get("model_only"):
-                if not await self._proven(incident):
-                    incident["status"] = "watching"
-                    self.store.save(incident, "Only the AI finds this suspicious, and replaying it in the sandbox did no harm. "
-                                              "The visitor stays on the real site.", "Sandbox")
+            if incident.get("model_only") or not (self.remote or self.observing):
+                proven = await self._proven(incident)
+                if incident["status"] != "investigating":  # the visitor went on meanwhile, and proved it
+                    return
+                if not proven:
+                    bait = incident.get("stopped") and not self._fixable(incident)
+                    incident["status"] = "contained" if bait else "watching"
+                    self.store.save(incident, "Answered with invented data. The visitor stays on the real site, because asking alone does no harm." if bait else
+                                              ("Only the AI finds this suspicious, and replaying" if incident.get("model_only") else "Replaying") +
+                                              " it in the sandbox did no harm. The visitor stays on the real site.", "Sandbox")
+                    reports.export(incident)
                     return
                 incident["model_only"] = False
                 self.store.save(incident, "Replaying the request in the sandbox did real damage", "Sandbox")
@@ -266,11 +283,16 @@ class Brain:
         Only attacks carried by the request itself can be proven this way. Reading an order is harmless or not
         depending on who asks, which a replay cannot tell.
         """
-        plan = self.plan(incident, self.live.source) if incident["attack_type"] in ("sqli", "xss") and self.live.source else None
+        if (incident.get("proof") or {}).get("verdict") == "proven":
+            return True
+        plan = self.plan(incident, self.live.source) if incident["attack_type"] in REPLAYABLE and self.live.source else None
         if plan is None:
             return False
         try:
-            return bool((await sandbox.reproduce(self.live.source, plan["case"])).get("proven"))
+            result = await sandbox.reproduce(self.live.source, plan["case"])
+            if result.get("proven"):
+                incident["proof"] = {"verdict": "proven", "reason": result["reason"], "how": "sandbox replay", "seconds": 0, "log": result.get("log", [])[:12]}
+            return bool(result.get("proven"))
         except sandbox.SandboxUnavailable:
             return False
 
@@ -283,9 +305,11 @@ class Brain:
         injection = incident["injection"]
         if injection and "." in injection["name"]:
             injection = None
+        claim = next((signal["value"] for signal in incident["signals"] if injection and signal["name"] == injection["name"]), "")
+        sent = {"sent": {injection["name"]: claim}} if injection and injection["where"] == "header" else {}
         case = {
             "attack_type": incident["attack_type"], "injection": injection,
-            "requests": [{**{key: request.get(key) for key in ("method", "path", "json", "authenticated")},
+            "requests": [{**sent, **{key: request.get(key) for key in ("method", "path", "json", "authenticated")},
                           "query": {name: value for name, value in (request.get("query") or {}).items() if "#" not in name}}
                          for request in incident["requests"] if source.find_handler(code, request["method"], request["path"]) is not None],
         }
@@ -295,8 +319,7 @@ class Brain:
             if not sinks:
                 return None
             handler, params = sinks[0], entry.path_params(incident["path"])
-            path = re.sub(r"\{(\w+)[^}]*\}", lambda match: params.get(match.group(1), "1"), handler.route)
-            case["sink_paths"] = [path]
+            case["sink_paths"] = [source.fill_route(handler.route, params)]
             case["requests"] = [{**request, "path": incident["path"]} for request in case["requests"]]
         return {"handler": handler.name, "case": case} if case["requests"] else None
 

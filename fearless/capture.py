@@ -3,6 +3,7 @@
 The body is recognised by its content, not by the type the visitor claims: a payload
 does not get past the checks by calling itself a picture.
 """
+import base64
 import hashlib
 import ipaddress
 import json
@@ -10,7 +11,7 @@ import re
 from urllib.parse import parse_qsl
 
 from . import config
-from .detect import Signal
+from .detect import UNSIGNED, Signal
 
 STORED_HEADERS = ("user-agent", "referer", "content-type")
 SECRET_WORDS = {"password", "passwd", "pass", "passphrase", "passcode", "pwd", "secret", "token", "otp", "cvv", "cvc", "iban", "ssn",
@@ -168,6 +169,17 @@ def _cookies(header):
     return _pairs((name.strip(), value.strip().strip('"')) for name, _, value in pairs if name.strip())
 
 
+def _unsigned(token):
+    """Whether a sign-in token asks to be believed without a signature. A site that does so lets everybody in."""
+    head, dot, rest = token.partition(".")
+    if not dot or "." not in rest or not head.startswith("ey") or len(head) > 2000:
+        return False
+    try:
+        return str(json.loads(base64.urlsafe_b64decode(head + "=" * (-len(head) % 4))).get("alg", "")).lower() == "none"
+    except (ValueError, AttributeError):
+        return False
+
+
 def capture(request, body, token):
     """Cookies and rare headers ("others") are only for the checks. redact() takes them out again."""
     captured = {
@@ -176,6 +188,8 @@ def capture(request, body, token):
         "cookies": _cookies(request.headers.get("cookie", "")),
         "others": {name: _text(value) for name, value in request.headers.items() if name not in STORED_HEADERS and (name not in NOT_CHECKED or "${" in value)},
     }
+    if any(map(_unsigned, [token, *captured["cookies"].values()])):
+        captured["others"]["authorization"] = UNSIGNED
     if body:
         captured |= _read_body(body, request.headers.get("content-type", ""))
     return captured
@@ -231,6 +245,8 @@ def redact(captured, signals):
         stored["text"] = captured["text"][:KEPT_TEXT] if suspicious else f"[{len(captured['text'])} characters]"
 
     def private(signal):
+        if signal.attack_type == "auth_bypass" and signal.reason.startswith("claims"):
+            return False  # "admin" or "true", nothing else gets here
         if signal.where == "cookie" or signal.where == "header" and signal.name not in STORED_HEADERS:
             return signal.score < config.TRAP_AT
         return signal.name not in proof and any(is_secret(part) for part in signal.name.split("."))

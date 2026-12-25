@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 ALLOWED_IMPORTS = {
     "collections", "datetime", "fastapi", "fastapi.responses", "hashlib", "hmac", "html", "math",
-    "re", "secrets", "sqlite3", "threading", "time", "typing", "urllib.parse",
+    "re", "secrets", "shlex", "sqlite3", "threading", "time", "typing", "urllib.parse",
 }
 FORBIDDEN_NAMES = {
     "eval", "exec", "compile", "open", "input", "globals", "locals", "vars", "getattr", "setattr", "delattr",
@@ -38,6 +38,11 @@ class Handler:
         pattern = re.sub(r"\{(\w+)[^}]*\}", r"(?P<\1>[^/]+)", self.route)
         match = re.fullmatch(pattern, path)
         return match.groupdict() if match else None
+
+
+def fill_route(route, params):
+    """The path of a page, with the numbers and names of a captured request in it."""
+    return re.sub(r"\{(\w+)[^}]*\}", lambda match: params.get(match.group(1), "1"), route)
 
 
 def handlers(source):

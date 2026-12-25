@@ -234,7 +234,7 @@ def test_the_disguises_used_to_test_a_rule_are_real():
 
 def test_an_exception_is_as_narrow_as_it_says(store):
     policy = Policy(store)
-    alarm = {**INCIDENT, "attack_type": "xss", "signals": [{"name": "q", "value": "<script>a(1)</script>"}]}
+    alarm = {**INCIDENT, "attack_type": "xss", "signals": [{"attack_type": "xss", "where": "query", "name": "q", "value": "<script>a(1)</script>"}]}
     passes = lambda value, **more: not policy.heed(ask(value, **more), inspect(ask(value, **more)))
     policy.excuse(alarm, "awa")
     assert passes("<script>a(2)</script>") and not passes("<script src=//evil.example></script>") and not passes("<script>a(1)</script>", path="/other")
@@ -248,6 +248,7 @@ def test_an_exception_is_as_narrow_as_it_says(store):
 def gateway(store, monkeypatch, **replaced):
     class Site:
         remote, url, source = True, "http://site.invalid", ""
+        busy = staticmethod(lambda: lambda: None)
 
     class Decoy:
         url = ""

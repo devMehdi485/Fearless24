@@ -45,7 +45,8 @@ MAX_UPLOAD = _int("MAX_UPLOAD_MB", 100) * 1024 * 1024
 REQUESTS_PER_MINUTE = _int("REQUESTS_PER_MINUTE", 3000)  # for one address, 0 means no limit
 SITE_TIMEOUT = _int("SITE_TIMEOUT", 60)  # seconds to wait for the protected site
 # What one visitor may do in a minute before it looks odd. The demo shop is small, a real site is not.
-ODD = {"records": _int("ODD_RECORDS", 20 if PROTECT_URL else 5), "kilobytes": _int("ODD_KILOBYTES", 2000 if PROTECT_URL else 16)}
+ODD = {"records": _int("ODD_RECORDS", 20 if PROTECT_URL else 5), "kilobytes": _int("ODD_KILOBYTES", 2000 if PROTECT_URL else 16),
+       "accounts": _int("ODD_ACCOUNTS", 20 if PROTECT_URL else 12)}
 
 # The agents' models come from A2Agent, OpenRouter or Featherless AI, all OpenAI-compatible. The first of
 # them that has a key is used. Without a key the agents use rules and codemods only.
@@ -97,6 +98,9 @@ TRIAGE_AT = _int("TRIAGE_AT", 30 if PROTECT_URL else REVIEW_AT)  # the Sentinel 
 INVESTIGATE_AT = 60  # open an incident and wake the Investigator
 TRAP_AT = 85  # certain enough to divert the request before it reaches the app
 QUARANTINE_SECONDS = _int("QUARANTINE_SECONDS", 1800)
+PROOF_SECONDS = _int("PROOF_SECONDS", 8)  # how long a request that looks like an attack may wait for the sandbox's verdict
+WARM_SANDBOXES = _int("WARM_SANDBOXES", 2)  # containers that stand ready, so that a verdict takes about a second
+DRAIN_SECONDS = _int("DRAIN_SECONDS", 60)  # how long an old version may finish its requests after a deployment
 UPKEEP_SECONDS = _int("UPKEEP_SECONDS", 60)
 RETENTION_DAYS = _int("RETENTION_DAYS", 30)  # closed incidents, statistics and the decoy's log
 

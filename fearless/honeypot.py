@@ -26,7 +26,7 @@ from target_app import seed
 from . import config
 from .detect import PROBE, SECRET_FILE
 from .llm import LLMError, parse_json, quote_untrusted
-from .targets import AppProcess
+from .targets import AppProcess, Toolbox
 
 log = logging.getLogger("fearless.honeypot")
 
@@ -34,7 +34,7 @@ TECHNIQUES = {  # MITRE ATT&CK
     "sqli": "T1190 Exploit public-facing application", "xss": "T1190 Exploit public-facing application",
     "command_injection": "T1190 Exploit public-facing application", "path_traversal": "T1190 Exploit public-facing application",
     "idor": "T1213 Data from information repositories", "exfiltration": "T1213 Data from information repositories",
-    "brute_force": "T1110 Brute force", "recon": "T1595 Active scanning", "honeytoken": "T1078 Valid accounts",
+    "brute_force": "T1110 Brute force", "credential_stuffing": "T1110.004 Credential stuffing", "auth_bypass": "T1548 Abuse of access rights", "recon": "T1595 Active scanning", "honeytoken": "T1078 Valid accounts",
     "prompt_injection": "Prompt injection against the defender", "nosqli": "T1190 Exploit public-facing application",
     "ssrf": "T1190 Exploit public-facing application", "xxe": "T1190 Exploit public-facing application",
 }
@@ -65,14 +65,29 @@ class Honeypot:
             return
         people = self._saved_people()
         self.people_engine = "model" if people else "generator"
+        code, password = f"NOVA-{secrets.token_hex(3).upper()}", "nv-" + secrets.token_hex(6)
         seed.create(self.database, people or seed.fake_people(180, seed=secrets.randbits(32), domain="novashop-mail.com"),
-                    users=[("admin", secrets.token_hex(12), "admin")])
+                    users=[("admin", secrets.token_hex(12), "admin")], staff_code=code)
         self._collect_bait()
-        self.app = await AppProcess("decoy", source, self.database).start()
+        self.plant(code, "decoy staff code")
+        self.plant(password, "decoy supplier password")
+        self.toolbox = Toolbox("decoy", seed.files(password))
+        self.box = asyncio.create_task(self.toolbox.start())
+        self.app = await AppProcess("decoy", source, self.database, self.toolbox.settings).start()
 
     async def stop(self):
         if self.app:
             await self.app.stop()
+            await asyncio.gather(self.box, return_exceptions=True)
+            await self.toolbox.stop()
+
+    def ordinary(self, token):
+        """Whether a session belongs to an ordinary customer. Administrators may read what is theft for others."""
+        try:
+            found = self._rows(self.live_db, "SELECT u.role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?", (token,))
+        except sqlite3.Error:
+            return True
+        return not found or found[0][0] != "admin"
 
     @property
     def url(self):

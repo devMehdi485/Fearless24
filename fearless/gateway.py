@@ -2,10 +2,14 @@
 
 Per request, in order:
   1. quarantined visitor?                         -> decoy
-  2. signatures, approved rules, memory, bait     -> decoy when certain (about a millisecond, no model)
-  3. otherwise the real site answers
-  4. behaviour over the last minute               -> the answer is replaced by the decoy's when certain
+  2. signatures, approved rules, memory, bait     -> about a millisecond, no model
+  3. certain? Then proof.py plays the request in the sandbox. Proven: the visitor moves to the decoy.
+     Harmless there: the real site answers after all. No verdict: this one request goes to the decoy.
+  4. otherwise the real site answers, and the last minute is looked at. What is certain now is proven the same way
   5. a copy goes to the agents through the event bus, after the fact
+
+A site whose code cannot be run here has no sandbox. There a request that is certainly an attack is refused, and a
+visitor is only locked out for what no customer does, see _isolate.
 
 In observe mode every visitor reaches the real site, and the event says what would have been stopped.
 """
@@ -28,7 +32,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from . import config
-from .capture import browser_fingerprint, capture, redact, session_token, short_hash, tracked_address, unknown_proxy, visitor_address
+from .capture import browser_fingerprint, capture, redact, route_shape, session_token, short_hash, tracked_address, unknown_proxy, visitor_address
 from .detect import Behaviour, Signal, inspect, sign_in, values_of
 
 log = logging.getLogger("fearless.gateway")
@@ -38,7 +42,8 @@ NOT_PASSED_ON = {"connection", "keep-alive", "proxy-authenticate", "proxy-author
 NOT_RETURNED = (b"transfer-encoding", b"connection", b"keep-alive", b"server", b"date")
 BUFFERED = 1_000_000  # answers up to this size are held back until the behaviour checks are done
 SLOW_CHECK = 32_000  # bytes from which the checks run beside the event loop, so other visitors do not wait
-STRIKES = 600  # seconds in which a second certain attack moves a real site's visitor to quarantine
+STRIKES = 600  # seconds in which attacks on different spots of a real site add up
+SPOTS = 3  # that many different ones lock their sender out. Somebody who writes about attacks does so in one field
 
 BLOCK_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Request refused</title>
 <body style="font:16px/1.5 system-ui;max-width:34rem;margin:15vh auto;padding:0 1rem"><h1 style="font-size:1.4rem">This request was refused</h1>
@@ -88,12 +93,14 @@ class Quarantine:
 
 
 class Gateway:
-    def __init__(self, live, honeypot, memory, bus, policy):
+    def __init__(self, live, honeypot, memory, bus, policy, prover=None):
         self.live, self.honeypot, self.memory, self.bus, self.policy = live, honeypot, memory, bus, policy
+        self.prover = prover  # judges requests in the sandbox, where the site's code can be run
+        self.held_back = deque(maxlen=200)  # milliseconds that requests waited for a verdict
         self.quarantine = Quarantine(policy.store)
         self.behaviour = Behaviour(odd=config.ODD, usual=lambda kind, route: policy.habits.usual(kind, route), learn=policy.learn)
         self.overhead = deque(maxlen=1000)  # milliseconds added to requests that reached the real site
-        self.strikes = {}  # visitor -> when the last certain attack was stopped
+        self.strikes = {}  # visitor -> {spot of the site: when an attack on it was stopped}
         self.minute, self.count = 0, defaultdict(int)  # requests per address in the current minute
         self.problems = {"unreachable": 0, "own_errors": 0, "flooding": 0, "unknown_proxy": ""}
         self.site_up = True
@@ -199,13 +206,15 @@ class Gateway:
         if rest is not None and not ("files" in captured or "binary" in captured):
             return Response("Request too large", 413)  # a file may pass half checked, a form or JSON may not
         held = not observing and self.quarantine.holds(ip, client, session)
+        overhead, answer, engine, proof = time.perf_counter() - started, {}, "", None
+        if self.prover and not held and not observing and (certain or signals and signals[0].score >= config.INVESTIGATE_AT):
+            proof, signals, certain = await self._prove(captured, signals, token, certain)
         stop, diverted = held or (certain and not observing), False
         limited = None if stop or observing else self._too_many(captured, visitor)
-        overhead, answer, engine = time.perf_counter() - started, {}, ""
 
         if stop:
             route = "decoy"
-            diverted = certain and not held and self._isolate(ip, client, session, token, signals)
+            diverted = certain and not held and self._isolate(ip, client, session, token, signals, captured, proof)
             response, engine, size = await self._decoy(request, body, captured, reference)
         elif limited:
             route, (response, size) = "limited", self._refuse(limited)
@@ -215,19 +224,23 @@ class Gateway:
             answer = {name: response.headers.get(name, "") for name in ("content-type", "location")}
             checked = time.perf_counter()
             signals = self._after(captured, signals, visitor, response.status_code, size, answer)
-            certain = certain or bool(signals) and signals[0].score >= config.TRAP_AT
-            limited = None if observing else self._over_limit(captured)
             overhead += time.perf_counter() - checked
+            if signals and signals[0].score >= config.TRAP_AT and not certain:
+                certain = True
+                if self.prover and not observing:
+                    proof, signals, certain = await self._prove(captured, signals, token, certain)
+            limited = None if observing else self._over_limit(captured)
             if certain and not observing:
                 # The real answer is discarded here, so this one never leaves the building.
                 await self._discard(response)
-                diverted, route = self._isolate(ip, client, session, token, signals), "decoy"
+                diverted, route = self._isolate(ip, client, session, token, signals, captured, proof), "decoy"
                 response, engine, size = await self._decoy(request, body, captured, reference)
             elif limited:
                 await self._discard(response)
                 route, (response, size) = "limited", self._refuse(limited)
             else:
                 self.overhead.append(overhead * 1000)
+                self._offer(visitor, captured, response, answer)
 
         stored, signals = redact(captured, signals)
         event = {
@@ -236,11 +249,38 @@ class Gateway:
             "diverted": diverted, "would_stop": certain and observing, "score": signals[0].score if signals else 0,
             "signals": [signal.as_dict() for signal in signals[:6]], "memory": match, "overhead_ms": round(overhead * 1000, 2),
             "failed_sign_in": bool(self.behaviour.latest.get("failed_sign_in")) and route == "app",
+            "proof": proof,
         }
         if route == "decoy":
             self.honeypot.record(event, engine)
         self.bus.publish(event)
         return response
+
+    async def _prove(self, captured, signals, token, certain):
+        """Asks the sandbox about anything suspicious. What it finds harmless is no longer held against the visitor."""
+        started = time.perf_counter()
+        proof = await self.prover.judge(captured, signals, token, dict(self.behaviour.latest))
+        self.held_back.append((time.perf_counter() - started) * 1000)
+        if proof["verdict"] == "proven":  # no longer a suspicion
+            signals[0].score = max(signals[0].score, 95)
+        if proof["verdict"] != "inert":
+            return proof, signals, certain or proof["verdict"] == "proven"
+        for signal in signals:
+            if signal.attack_type != "prompt_injection":  # harmless for the site, but it may be meant for our own agents
+                signal.score = min(signal.score, config.REVIEW_AT - 1)
+        return proof, sorted(signals, key=lambda signal: -signal.score), False
+
+    def _offer(self, visitor, captured, response, answer):
+        """Notes which records the site offered to this visitor. Compressed pages are read too, long ones are not."""
+        kind, body = answer.get("content-type", ""), getattr(response, "body", b"")
+        if not captured.get("authenticated") or not ("json" in kind or "html" in kind) or not 0 < len(body) <= 200_000:
+            return
+        if response.headers.get("content-encoding", "") == "gzip":
+            try:
+                body = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(body, 400_000)
+            except zlib.error:
+                return
+        self.behaviour.offer(visitor, body.decode("utf-8", errors="replace"))
 
     def _after(self, captured, signals, visitor, status, size, answer):
         """Adds what the site's answer and the last minute say about a request that was let through."""
@@ -254,14 +294,23 @@ class Gateway:
             behaviour = []
         return sorted([*signals, *behaviour], key=lambda signal: -signal.score)
 
-    def _isolate(self, ip, client, session, token, signals):
-        """Moves a visitor to the decoy for a while. On a real site one stopped request alone does not lock anybody out."""
-        now, visitor = time.time(), f"{ip}|{client}"
-        if self.live.remote and signals[0].score < 98 and self.strikes.get(visitor, 0) < now - STRIKES:
+    def _isolate(self, ip, client, session, token, signals, captured, proof):
+        """Moves a visitor to the decoy for a while, once there is proof.
+
+        Where nothing can be replayed, three things count: use of bait, a minute that no person can have typed, and
+        attacks on several different spots of the site. Anything less only costs the visitor the one request."""
+        if self.prover:
+            if proof["verdict"] != "proven":
+                return False
+        elif signals[0].score < 98 or signals[0].where != "behaviour" and signals[0].attack_type != "honeytoken":
+            now, visitor, top = time.time(), f"{ip}|{client}", signals[0]
             if len(self.strikes) > 10_000:
-                self.strikes = {key: at for key, at in self.strikes.items() if at > now - STRIKES}
-            self.strikes[visitor] = now
-            return False
+                self.strikes = {key: spots for key, spots in self.strikes.items() if max(spots.values()) > now - STRIKES}
+            spots = {spot: at for spot, at in self.strikes.get(visitor, {}).items() if at > now - STRIKES}
+            spots["" if top.where == "behaviour" else f"{route_shape(captured['path'])} {top.where} {top.name}"] = now
+            self.strikes[visitor] = spots
+            if len(spots) < SPOTS:
+                return False
         self.quarantine.add(ip, client, session)
         self.honeypot.adopt_session(token)
         return True
@@ -288,6 +337,7 @@ class Gateway:
             content = self._upload(body, rest)
             if "content-length" in request.headers:
                 headers.append(("content-length", request.headers["content-length"]))
+        done = self.live.busy() if base == self.live.url else lambda: None  # an old version stays until its last answer is out
         try:
             question = self.http.build_request(request.method, url, content=content, headers=headers)
             try:
@@ -311,9 +361,15 @@ class Gateway:
                         break
                 else:
                     await reply.aclose()
+            if whole:
+                done()
         except TooLarge:
+            done()
             return Response("Request too large", 413), 0
-        except httpx.HTTPError as error:
+        except BaseException as error:
+            done()
+            if not isinstance(error, httpx.HTTPError):
+                raise
             log.warning("The site did not answer: %s", type(error).__name__)
             if base == self.live.url:
                 self.site_up = False
@@ -323,8 +379,8 @@ class Gateway:
         if base == self.live.url:
             self.site_up = True
         raw = b"".join(chunks)
-        response = Response(raw, reply.status_code) if whole else StreamingResponse(self._passing(chunks, stream, reply), reply.status_code)
-        response.upstream = reply
+        response = Response(raw, reply.status_code) if whole else StreamingResponse(self._passing(chunks, stream, reply, done), reply.status_code)
+        response.upstream, response.done = reply, done
         response.raw_headers = [(name.lower(), self._own_address(name, value)) for name, value in reply.headers.raw if name.lower() not in NOT_RETURNED]
         if whole and request.method != "HEAD" and not announced and reply.status_code not in (204, 304):
             response.raw_headers.append((b"content-length", str(size).encode()))
@@ -356,7 +412,7 @@ class Gateway:
             yield chunk
 
     @staticmethod
-    async def _passing(chunks, stream, reply):
+    async def _passing(chunks, stream, reply, done):
         try:
             for chunk in chunks:
                 yield chunk
@@ -365,11 +421,13 @@ class Gateway:
         finally:
             with anyio.CancelScope(shield=True):  # the visitor may have left
                 await reply.aclose()
+            done()
 
     @staticmethod
     async def _discard(response):
         if isinstance(response, StreamingResponse):
             await response.upstream.aclose()
+            response.done()
 
     @staticmethod
     def _refuse(rule):

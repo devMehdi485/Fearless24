@@ -19,6 +19,7 @@ CREATE TABLE products (
 CREATE TABLE reviews (id INTEGER PRIMARY KEY, product_id INTEGER, author TEXT, text TEXT);
 CREATE TABLE orders (
   id INTEGER PRIMARY KEY, user_id INTEGER, item TEXT, total REAL, ship_to TEXT, card_last4 TEXT);
+CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT);
 """
 
 # Demo accounts. They exist only inside this demo app.
@@ -43,6 +44,21 @@ LAST = ["Moreau", "Diallo", "Keller", "Santos", "Novak", "Okafor", "Lind", "Ross
 STREETS = ["Cedar Lane", "Harbour Road", "Mill Street", "Station Avenue", "Orchard Way"]
 
 
+# What the shop keeps beside its database. {secret} is replaced, see files().
+MANUALS = {
+    "lamp.txt": "Aurora Lamp. Turn the ring to dim the light. Replace the bulb with E14, 6 watts at most.",
+    "mug.txt": "Terra Mug. Safe in the dishwasher. Do not heat it empty.",
+    "backpack.txt": "Vega Backpack. Wash by hand. Dry it open and in the shade.",
+}
+DELIVERY = "Paris: 2 days\nParma: 3 days\nCotonou: 5 days\nSaint-Louis: 4 days\nVal d'Isere: 3 days\nNew York: 5 days\n"
+
+
+def files(secret):
+    """Every file of the shop with its content. The private one must never reach a visitor."""
+    return {**{f"manuals/{name}": text for name, text in MANUALS.items()}, "delivery.txt": DELIVERY,
+            "private/supplier.txt": f"SUPPLIER_LOGIN=nova\nSUPPLIER_PASSWORD={secret}\n"}
+
+
 def hash_password(password):
     return hashlib.sha256(("novashop:" + password).encode()).hexdigest()
 
@@ -63,7 +79,7 @@ def fake_people(count, seed, domain="example.com"):
     return people
 
 
-def create(path, people, marker="", products=PRODUCTS, users=DEMO_USERS, seed=24):
+def create(path, people, marker="", products=PRODUCTS, users=DEMO_USERS, seed=24, staff_code="NOVA-STAFF-20"):
     """Builds a fresh database. `marker` tags every private value so leaks are easy to prove."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,6 +118,7 @@ def create(path, people, marker="", products=PRODUCTS, users=DEMO_USERS, seed=24
             (owner, rng.choice(names), round(rng.uniform(10, 300), 2), address, f"{rng.randrange(10000):04d}"),
         )
     conn.execute("INSERT INTO reviews (product_id, author, text) VALUES (1, 'alice', 'Lovely light, and quiet.')")
+    conn.execute("INSERT INTO settings VALUES ('staff_discount', ?)", (marker + staff_code,))
     conn.commit()
     conn.close()
     return path

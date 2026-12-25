@@ -10,13 +10,14 @@ import json
 import secrets
 import weakref
 
-from .config import ROOT
+from .config import DATA, ROOT
 
 SANDBOX_DIR = ROOT / "sandbox"
 TARGET_DIR = ROOT / "target_app"
 TIMEOUT = 90
+OWNER = hashlib.sha256(str(DATA.resolve()).encode()).hexdigest()[:12]  # tells the containers of this installation from others
 LIMITS = [
-    "--rm", "-i", "--network", "none", "--read-only", "--tmpfs", "/work:size=64m,mode=1777", "--memory", "512m",
+    "--label", f"fearless24={OWNER}", "--rm", "-i", "--network", "none", "--read-only", "--tmpfs", "/work:size=64m,mode=1777", "--memory", "512m",
     "--memory-swap", "512m", "--cpus", "2", "--pids-limit", "256", "--cap-drop", "ALL",
     "--security-opt", "no-new-privileges",
 ]
@@ -28,7 +29,7 @@ def _lock(name):
     """The locks of the running event loop, because asyncio locks cannot be shared between loops."""
     locks = _locks.setdefault(asyncio.get_running_loop(), {})
     if not locks:
-        locks.update(slots=asyncio.Semaphore(2), build=asyncio.Lock())
+        locks.update(slots=asyncio.Semaphore(2), proofs=asyncio.Semaphore(3), build=asyncio.Lock())  # a visitor's proof never waits for a patch
     return locks[name]
 
 
@@ -75,31 +76,166 @@ async def prepare():
         return tag
 
 
-async def reproduce(code, case):
+class Judges:
+    """Containers that have loaded everything and wait for a job, so that a verdict takes half a second.
+
+    A judge that saw nothing harmful takes the next job. After an attack that worked, or a patch, it is thrown away:
+    whatever ran inside could have changed it."""
+
+    def __init__(self):
+        self.idle, self.starting, self.wanted, self.asking, self.error = [], set(), 0, 0, ""
+        self.news = asyncio.Condition()
+
+    async def _start(self):
+        judge, error = None, ""
+        try:
+            name = "fearless24-judge-" + secrets.token_hex(6)
+            process = await asyncio.create_subprocess_exec("docker", "run", "--name", name, *LIMITS, await prepare(), limit=2**24,
+                                                           stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            process.container = name
+            try:
+                line = await asyncio.wait_for(process.stdout.readline(), 60)
+            except asyncio.TimeoutError:
+                line = b""
+            if line.strip() == b"READY":
+                judge = process
+            else:
+                dismiss(process)
+                error = (await process.stderr.read()).decode(errors="replace").strip()[-300:] or "Docker did not start a container within a minute"
+        except (SandboxUnavailable, OSError) as problem:
+            error = str(problem) if isinstance(problem, SandboxUnavailable) else "Docker is not installed"
+        async with self.news:
+            self.error = error
+            if judge:
+                self.idle.append(judge)
+            self.news.notify_all()
+
+    def keep(self, count=None):
+        """Starts as many as are missing, for the callers that wait and for the reserve."""
+        self.wanted = self.wanted if count is None else count
+        self.idle = [process for process in self.idle if process.returncode is None]
+        for _ in range(self.wanted + self.asking - len(self.idle) - len(self.starting)):
+            task = asyncio.create_task(self._start())
+            self.starting.add(task)
+            task.add_done_callback(self.starting.discard)
+
+    async def take(self):
+        self.asking += 1
+        try:
+            async with self.news:
+                while True:
+                    self.keep()
+                    if self.idle:
+                        return self.idle.pop(0)
+                    await self.news.wait()
+                    if self.error and not self.idle:
+                        raise SandboxUnavailable(self.error)
+        finally:
+            self.asking -= 1
+            self.keep()
+
+    async def give_back(self, process):
+        if len(self.idle) >= self.wanted:
+            dismiss(process)
+            return
+        async with self.news:
+            self.idle.append(process)
+            self.news.notify_all()
+
+    async def close(self):
+        self.wanted = 0
+        await asyncio.gather(*self.starting, return_exceptions=True)
+        for process in self.idle:
+            process.stdin.close()  # a judge ends when its input does
+        await asyncio.gather(*[asyncio.wait_for(process.wait(), 10) for process in self.idle], return_exceptions=True)
+        self.idle.clear()
+
+
+_judges = weakref.WeakKeyDictionary()
+_endings = set()
+
+
+def judges():
+    return _judges.setdefault(asyncio.get_running_loop(), Judges())
+
+
+def dismiss(process):
+    """Ends a container without waiting for it."""
+    async def end():
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        try:
+            await _docker("rm", "-f", process.container)
+        except SandboxUnavailable:
+            pass
+
+    task = asyncio.create_task(end())
+    _endings.add(task)
+    task.add_done_callback(_endings.discard)
+
+
+async def sweep():
+    """Removes containers that an earlier run of this installation left behind, for example after a power cut."""
+    try:
+        _, out, _ = await _docker("ps", "-aq", "--filter", f"label=fearless24={OWNER}")
+        if out.split():
+            await _docker("rm", "-f", *out.split())
+    except SandboxUnavailable:
+        pass
+
+
+async def _judge(job, seconds, slot):
+    """Gives one job to one container. Returns its answer, or None when it took too long."""
+    async with _lock(slot):
+        process = await judges().take()
+        clean = False
+        try:
+            if slot == "slots":  # testing patches is heavy, and must not slow down a visitor who waits for a verdict
+                await _docker("update", "--cpu-shares", "128", process.container)
+            process.stdin.write(json.dumps(job).encode() + b"\n")
+            await process.stdin.drain()
+            answer = (await asyncio.wait_for(process.stdout.readline(), seconds)).decode(errors="replace")
+            clean = bool(job["prove"]) and '"inert": true' in answer
+            if answer:
+                return answer
+            await process.wait()
+            return f"The sandbox crashed (exit {process.returncode}): " + (await process.stderr.read()).decode(errors="replace").strip()[-200:]
+        except asyncio.TimeoutError:
+            return None
+        except (ConnectionError, OSError) as error:
+            return f"The sandbox went away: {type(error).__name__}"
+        finally:
+            if clean:
+                await judges().give_back(process)
+            else:
+                dismiss(process)
+
+
+async def prove(code, case):
+    """What one request does to this code, compared with a harmless one. Returns "proven", "inert", "reason" and "log"."""
+    return await verify(code, None, case, prove=True)
+
+
+async def reproduce(code, case, warm=False):
     """Does this attack work against this code? Returns a verdict with "reproduced" and "reason"."""
-    return await verify(code, None, case)
+    return await verify(code, None, case, warm=warm)
 
 
-async def verify(original, patched, case, regressions=()):
+async def verify(original, patched, case, regressions=(), prove=False, warm=False):
     """Returns the judge's verdict on a candidate patch."""
-    tag = await prepare()
-    nonce, name = secrets.token_hex(16), "fearless24-judge-" + secrets.token_hex(6)
+    nonce = secrets.token_hex(16)
     job = {
-        "nonce": nonce, "original": original, "patched": patched, "case": case, "regressions": list(regressions),
+        "nonce": nonce, "original": original, "patched": patched, "case": case, "regressions": list(regressions), "prove": prove,
         "files": {item: (TARGET_DIR / item).read_text(encoding="utf-8") for item in ("seed.py", "normal_behaviour.py")},
     }
-    async with _lock("slots"):
-        try:
-            code, out, err = await _docker("run", "--name", name, *LIMITS, tag, stdin=json.dumps(job).encode(), timeout=TIMEOUT)
-        except SandboxUnavailable:
-            await _docker("rm", "-f", name)
-            return {"passed": False, "reason": f"The sandbox run exceeded {TIMEOUT} s", "steps": []}
-    if code == 125:
-        raise SandboxUnavailable(err.strip()[-300:])
+    answer = await _judge(job, TIMEOUT, "proofs" if prove or warm else "slots")
+    if answer is None:
+        return {"passed": False, "reason": f"The sandbox run exceeded {TIMEOUT} s", "steps": []}
     try:
-        verdict = json.loads(out.strip().splitlines()[-1])
-    except (IndexError, ValueError):
-        return {"passed": False, "reason": f"The sandbox crashed (exit {code}): {err.strip()[-200:]}", "steps": []}
+        verdict = json.loads(answer)
+    except ValueError:
+        return {"passed": False, "reason": answer, "steps": []}
     if verdict.pop("nonce", None) != nonce:
         return {"passed": False, "reason": "The verdict was tampered with", "steps": []}
     return verdict

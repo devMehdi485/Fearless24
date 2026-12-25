@@ -46,6 +46,13 @@ def check_a_typo_does_not_lock_the_account(client):
     _login(client, "alice", "alice-demo")
 
 
+def check_a_whole_office_can_sign_in(client):
+    # Ten people behind one address, each with a typo first.
+    for _ in range(10):
+        client.post("/api/login", json={"username": f"colleague{_}", "password": "typo"}, headers={"x-forwarded-for": "192.0.2.99"})
+    assert client.post("/api/login", json={"username": "bob", "password": "bob-demo"}, headers={"x-forwarded-for": "192.0.2.99"}).status_code == 200
+
+
 def check_profile(client):
     reply = client.get("/api/me", headers=_login(client, "alice", "alice-demo"))
     assert reply.json()["username"] == "alice"
@@ -73,6 +80,30 @@ def check_reviews_are_published_and_shown(client):
     assert reply.status_code == 201
     text = client.get("/products/3").text
     assert "Keeps coffee hot" in text and "bob" in text
+
+
+def check_manuals_can_be_read(client):
+    reply = client.get("/api/manuals", params={"file": "mug.txt"})
+    assert reply.status_code == 200 and "dishwasher" in reply.json()["text"], reply.text
+    assert client.get("/api/manuals", params={"file": "sofa.txt"}).status_code == 404
+
+
+def check_delivery_times_by_city(client):
+    for city, days in (("Cotonou", "5 days"), ("new york", "5 days"), ("Saint-Louis", "4 days"), ("Val d'Isere", "3 days")):
+        reply = client.get("/api/delivery", params={"city": city})
+        assert reply.status_code == 200 and days in reply.json()["answer"], (city, reply.text)
+    assert "not deliver" in client.get("/api/delivery", params={"city": "Atlantis"}).json()["answer"]
+
+
+def check_the_assistant_answers(client):
+    for question, word in (("How long does delivery take?", "two to five days"), ("Can I return a mug?", "30 days"), ("hello", "I can help")):
+        assert word in client.post("/api/assistant", json={"message": question}).json()["answer"], question
+
+
+def check_sales_are_for_administrators(client):
+    assert client.get("/api/admin/sales", headers=_login(client, "alice", "alice-demo")).status_code == 403
+    reply = client.get("/api/admin/sales", headers=_login(client, "admin", "nova-admin-demo"))
+    assert reply.status_code == 200 and len(reply.json()["sales"]) == 50
 
 
 CHECKS = [value for name, value in list(globals().items()) if name.startswith("check_")]

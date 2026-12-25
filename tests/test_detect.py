@@ -171,8 +171,15 @@ def login(name="alice"):
 
 def test_two_typos_are_fine_and_guessing_is_not():
     watch = Behaviour(Clock())
-    scores = [max([s.score for s in watch.observe("v1", login(), 401, 40)], default=0) for _ in range(9)]
-    assert scores[:4] == [0, 0, 0, 0] and scores[4] == 60 and scores[-1] >= TRAP_AT
+    guess = lambda word, user="alice": {**login(), "json": {"username": user, "password": word}}
+    top = lambda visitor, request: max(watch.observe(visitor, request, 401, 40), key=lambda signal: signal.score, default=None)
+    scores = [getattr(top("v1", guess(f"summer{n}")), "score", 0) for n in range(12)]
+    assert scores[:4] == [0, 0, 0, 0] and scores[4] == 60 and scores[8] < TRAP_AT <= scores[9]
+    # Somebody who types the same wrong password again and again is no attacker.
+    assert max(getattr(top("v2", guess("Summer-2025")), "score", 0) for _ in range(20)) < TRAP_AT
+    # A list of accounts from one address is, once there are too many for a typo each.
+    found = [top("v3", guess("leaked", f"user{n}")) for n in range(12)]
+    assert found[-1].attack_type == "credential_stuffing" and found[-1].score >= TRAP_AT and found[7].score < TRAP_AT
 
 
 def test_guessing_from_many_addresses_is_noticed():

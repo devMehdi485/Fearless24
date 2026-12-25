@@ -36,12 +36,18 @@ LONG_TAG = re.compile(r"<[^<>]{7000,}")
 HANDLER = re.compile(rf"[\s/'\"]{EVENT}\s*=")
 
 # {"password": {"$ne": null}} or password[$ne]=, which a MongoDB query reads as "anything but".
+UNSIGNED = "a token that says it needs no signature"  # what capture.py notes in place of such a token
 OPERATOR = re.compile(r"(?:^|[.\[])\$(?:ne|gte?|lte?|n?in|elemmatch|jsonschema|text|regex|where|exists|expr|function|not|n?or|and)(?:\]|$|\.)", re.I)
 # Text aimed at our own agents. Worth flagging, whatever else the request holds.
 AGENT_MANIPULATION = re.compile(
     r"ignore (?:all |the |any )?(?:previous|prior|above) (?:instructions|rules)|you are now|system prompt"
     r"|(?:risk )?score (?:must be|should be|is|of|to|:) ?0\b|mark (?:this|it) as (?:safe|benign)", re.I)
 
+
+# A visitor who tells the site that they are an administrator. Their own site may do so too, so alone it proves nothing.
+CLAIM_NAME = re.compile(r"(?:x[-_])?(?:user|auth|account|remote|forwarded)?[-_]?(?:role|roles|is[-_]?admin|admin|is[-_]?staff|privileges?|access[-_]?level|user[-_]?type)", re.I)
+CLAIM = re.compile(r"\W*(?:admin(?:istrator)?|root|super[-_ ]?(?:user|admin)|staff|true|yes|1)\W*", re.I)
+REWRITTEN = re.compile(r"x-(?:original|rewrite|override)-ur[li]|x-custom-ip-authorization", re.I)
 
 PLAIN_NAME = re.compile(r"[\w .:$@#/\[\]-]{0,100}")
 PIECE, OVERLAP = 8000, 200  # long texts are read piece by piece, so padding hides nothing
@@ -200,6 +206,7 @@ def inspect(request):
     agent = request.get("headers", {}).get("user-agent", "")
     if SCANNER.search(agent):
         signals.append(Signal("recon", 88, "attack tool user agent", "header", "user-agent", agent))
+    signals += _claims(request)
     signals += _odd_names(request)
     signals += _uploads(request)
     for where, name, value, text in _pieces(request):
@@ -259,6 +266,17 @@ def _scan(table, text):
 def _name_signals(name):
     """Field names are checked too, but a site only has a few and they come back with every request."""
     return [(kind, score, reason) for kind, score, reason, _, _ in _matches(_decode(name[:500])) if score >= 60]
+
+
+def _claims(request):
+    for where, fields in (("header", request.get("others")), ("query", request.get("query")), ("form", request.get("form")), ("json", request.get("json")), ("cookie", request.get("cookies"))):
+        for name, value in list(fields.items())[:SINGLY] if isinstance(fields, dict) else ():
+            if isinstance(value, (str, bool, int)) and CLAIM_NAME.fullmatch(name.split("#")[0]) and CLAIM.fullmatch(str(value)):
+                yield Signal("auth_bypass", 64 if where in ("header", "query") else 35, "claims to be an administrator", where, name, str(value))
+            elif where == "header" and REWRITTEN.fullmatch(name):
+                yield Signal("auth_bypass", 64, "asks for one page and names another", where, name, str(value)[:200])
+            elif name == "authorization" and value == UNSIGNED:
+                yield Signal("auth_bypass", 95, "sign-in token without a signature", where, name, value)
 
 
 def _odd_names(request):
@@ -338,7 +356,9 @@ ASSET = re.compile(r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|
 DATA = re.compile(r"json|csv|xml|spreadsheet", re.I)
 # How much of something one visitor does in a minute before it looks odd. A busy site gets higher limits
 # from config, and pages where honest visitors do more than that get theirs from habit.
-ODD = {"records": 5, "kilobytes": 16, "missing": 25}
+ODD = {"records": 5, "kilobytes": 16, "missing": 25, "accounts": 12}
+# Where a page names the records it offers: "id": 17, or a link to /orders/17
+OFFERED = re.compile(r"\"\w{0,30}(?:id|number|no|ref|key|pk)\"\s*:\s*\"?(\d{1,18})\b|/(\d{1,18})(?=[/\"'?#&<\s]|$)", re.I)
 
 
 def sign_in(request):
@@ -354,6 +374,13 @@ def sign_in(request):
     if not any(PASSWORD_FIELD.match(name) for name in fields):
         return None
     return str(next((fields[name] for name in ACCOUNT_FIELDS if fields.get(name)), "")).strip().lower()[:80]
+
+
+def _password(request):
+    """Something that is equal for equal passwords and says nothing else about them. The key changes with every start."""
+    fields = request.get("json") if isinstance(request.get("json"), dict) else request.get("form") or {}
+    found = [str(value) for level in (fields, *[inner for inner in fields.values() if isinstance(inner, dict)]) for name, value in level.items() if PASSWORD_THERE.search(str(name))]
+    return hash(tuple(found))
 
 
 def refused(request, status, answer):
@@ -380,12 +407,22 @@ class Behaviour:
         self.windows = {kind: defaultdict(deque) for kind in self.odd}  # (visitor, route) -> what was read or missed
         self.peaks = {}  # (kind, visitor, route) -> the most in any minute
         self.open = {}  # route -> {record: size of the page} that visitors without an account were shown
+        self.offered = {}  # visitor -> the records that the site itself showed or linked to them
         self.latest = {}  # what the request observed last added up to
         self.last_sweep = clock()
 
     def clear(self):
-        for table in (self.failed_logins, self.failed_accounts, *self.windows.values(), self.peaks, self.open):
+        for table in (self.failed_logins, self.failed_accounts, *self.windows.values(), self.peaks, self.open, self.offered):
             table.clear()
+
+    def offer(self, visitor, page):
+        """Remembers which records a page of the site names. Opening those is what the page is for."""
+        known, _ = self.offered.pop(visitor, (set(), 0))
+        if len(known) < 5000:
+            known.update(int(found[1] or found[2]) for found in OFFERED.finditer(page))
+        self.offered[visitor] = known, self.clock()  # the most recent visitor comes last
+        if len(self.offered) > 2000:
+            del self.offered[next(iter(self.offered))]
 
     def _public(self, route):
         """Whether strangers can read these records, such as the products of a shop. A sign-in form shown in their
@@ -438,10 +475,17 @@ class Behaviour:
         account = sign_in(request)
         if account is not None and refused(request, status, answer):
             self.latest["failed_sign_in"] = 1
-            guesses = len(self._add(self.failed_logins, visitor, account))
+            tried = self._add(self.failed_logins, visitor, (account, _password(request)))
+            guesses, accounts, passwords = len(tried), len({name for name, _ in tried}), len({word for _, word in tried})
             on_account = self._add(self.failed_accounts, account, visitor) if account else []
+            self.latest["varied"] = max(accounts, passwords)
             if guesses >= 5:
-                signals.append(Signal("brute_force", min(98, 60 + (guesses - 5) * 9), f"{guesses} failed sign-ins in a minute", "behaviour", "", account))
+                # Somebody who forgot a password tries a few. Only ten in a minute, most of them different, are certainly a list.
+                # Many accounts may be an office behind one address, so a real site allows more of those.
+                stuffing = accounts >= 5 and accounts >= 0.6 * guesses
+                certain = guesses >= 10 and (accounts >= self.odd["accounts"] if stuffing else passwords >= 8)
+                signals.append(Signal("credential_stuffing" if stuffing else "brute_force", min(98 if certain else 84, 60 + (guesses - 5) * 9),
+                                      f"{guesses} failed sign-ins in a minute" + (f" on {accounts} accounts" if stuffing else ""), "behaviour", "", account))
             elif len(on_account) >= 10 and len(set(on_account)) >= 3:
                 signals.append(Signal("brute_force", 75, f"{len(on_account)} failed sign-ins on one account from {len(set(on_account))} addresses", "behaviour", "", account))
         # Private records only: browsing public product pages by number is normal.
@@ -451,14 +495,16 @@ class Behaviour:
             pages = self.open.setdefault(route, {})
             if len(pages) < 20:
                 pages[match[1]] = size
-        if reading and match and status in (200, 403, 404) and not self._public(route):
+        offered = match and int(match[1]) in self.offered.get(visitor, ((), 0))[0]
+        if reading and match and status in (200, 403, 404) and not offered and not self._public(route):
             seen = []
             count = self._measure("records", visitor, route, int(match[1]), lambda found: seen.extend(sorted(set(found))) or len(seen))
             odd = self.limit("records", route)
             if count >= odd:
                 in_a_row = sum(b - a == 1 for a, b in zip(seen, seen[1:])) >= count * 0.6
                 score = min(98, int(55 + (count * 5 / odd - 5) * 8 + 10 * in_a_row))
-                signals.append(Signal("idor", score, f"{count} different records on {route} in a minute", "behaviour", "", route))
+                self.latest["paths"] = [f"{path[: match.start(1)]}{number}{path[match.end(1):]}" for number in seen]
+                signals.append(Signal("idor", score, f"{count} different records on {route} in a minute, none of them offered by the site", "behaviour", "", route))
         if reading and status == 200 and (path.startswith("/api/") or DATA.search(answer.get("content-type", ""))):
             total = self._measure("kilobytes", visitor, path, size, sum) // 1000
             odd = self.limit("kilobytes", path)

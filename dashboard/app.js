@@ -32,7 +32,9 @@ const STATUS = {
 const RULE_STATUS = { patching: "Writing rule", patch_ready: "Rule ready for review" };
 const SCENARIOS = [
   ["everything", "Full demo"], ["sqli", "SQL injection"], ["sqli_variant", "Same attack, new address"], ["xss", "XSS"], ["idor", "IDOR"],
-  ["exfiltration", "Data theft"], ["brute_force", "Password guessing"], ["recon", "Probing and bait"], ["agent_manipulation", "Fool the AI"],
+  ["exfiltration", "Data theft"], ["brute_force", "Password guessing"], ["credential_stuffing", "Stolen passwords"],
+  ["path_traversal", "File theft"], ["command_injection", "Shell commands"], ["auth_bypass", "False administrator"], ["prompt_injection", "Assistant tricked"],
+  ["recon", "Probing and bait"], ["agent_manipulation", "Fool our AI"],
   ["shoppers", "Honest shoppers"],
 ];
 const incidents = new Map();

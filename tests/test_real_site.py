@@ -121,12 +121,19 @@ def test_an_approved_rule_stops_what_no_signature_knows(place):
     assert rule["hits"] >= 1 and incident(place, "sqli", "shielded")
 
 
-def test_one_strange_request_locks_nobody_out_and_two_attacks_do(place):
+def attack_all_over(visitor):
+    """Attacks on three different spots, which no customer sends. Each one is refused by itself, the third locks the sender out."""
+    return [visitor.get("/find", params={"words": THEFT}).status_code, visitor.get("/find", params={"sort": THEFT}).status_code,
+            visitor.post("/comments", data={"text": "<script>alert(1)</script>"}).status_code]
+
+
+def test_attacks_are_refused_one_by_one_and_only_an_attack_on_the_whole_site_locks_out(place):
     visitor = place.visitor("203.0.113.7")
-    first = visitor.get("/find", params={"words": THEFT})
-    assert first.status_code == 403 and "REAL-SECRET" not in first.text and "reference" in first.text
-    assert visitor.get("/").status_code == 200
-    assert visitor.get("/find", params={"words": THEFT}).status_code == 403 and visitor.get("/").status_code == 403
+    for _ in range(4):  # somebody who writes a course about SQL might do this
+        first = visitor.get("/find", params={"words": THEFT})
+        assert first.status_code == 403 and "REAL-SECRET" not in first.text and "reference" in first.text
+        assert visitor.get("/").status_code == 200
+    assert attack_all_over(visitor) == [403] * 3 and visitor.get("/").status_code == 403
     assert "203.0.113.7" in place.state()["status"]["quarantined"]
     neighbour = place.visitor("203.0.113.7", browser="Mozilla/5.0 Somebody else in the same office")
     assert neighbour.get("/").status_code == 200
@@ -216,7 +223,7 @@ def test_a_site_that_is_down_is_reported_and_comes_back(place):
 
 def test_decisions_survive_a_restart(place):
     locked = place.visitor("203.0.113.13")
-    assert [locked.get("/find", params={"words": THEFT}).status_code for _ in range(2)] == [403, 403]
+    assert attack_all_over(locked) == [403] * 3
     rules = {rule["id"] for rule in place.console.get("/api/rules").json()["rules"]}
     place.console.get("/api/summary")
     place.stop()

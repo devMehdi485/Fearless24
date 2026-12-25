@@ -76,13 +76,13 @@ def story(tmp_path_factory):
         started = time.monotonic()
         phase = lambda name: print(f"{name}: {time.monotonic() - started:.0f} s")
         assert system.console.post("/api/simulate/everything").status_code == 200
-        system.until(lambda s: "everything" not in s["status"]["running"], 90, "the simulation")
+        system.until(lambda s: "everything" not in s["status"]["running"], 120, "the simulation")
         phase("attacks over")
         system.attacked = system.settled()
         phase("patches ready")
 
         system.conflicts = 0
-        for _ in range(12):
+        for _ in range(24):
             ready = [item for item in system.state()["incidents"] if item["status"] == "patch_ready"]
             if not ready:
                 break
@@ -104,6 +104,8 @@ def by_target(state):
 HOLES = [
     ("sqli", "GET /api/products"), ("sqli", "POST /api/login"), ("xss", "POST /api/products/{product_id}/reviews"), ("xss", "GET /search"),
     ("idor", "GET /api/orders/{order_id}"), ("exfiltration", "GET /api/customers"), ("brute_force", "POST /api/login"),
+    ("credential_stuffing", "POST /api/login"), ("path_traversal", "GET /api/manuals"), ("command_injection", "GET /api/delivery"),
+    ("prompt_injection", "POST /api/assistant"), ("auth_bypass", "GET /api/admin/sales"),
 ]
 
 
