@@ -21,6 +21,8 @@ log = logging.getLogger("fearless.fleet")
 LOCAL = ("127.0.0.1", "::1", "localhost")
 SETTINGS = {"SESSION_COOKIES", "ODD_RECORDS", "ODD_KILOBYTES", "ODD_ACCOUNTS", "REQUESTS_PER_MINUTE", "MAX_UPLOAD_MB", "SITE_TIMEOUT", "KEEP_HOST", "TRUSTED_PROXIES", "TRIAGE_AT"}
 NOT_SHARED = ("PROTECT_URL", "SITE_NAME", "START_MODE", "REDIS_URL", "QDRANT_URL", "GITHUB_REPO", "GITHUB_BASE", "CONSOLE_HTTPS", "CONSOLE_NAMES", "ADAPTION_API_KEY", "AUTOPILOT", *SETTINGS)
+FOR_ALL = ("TRUSTED_PROXIES", "REQUESTS_PER_MINUTE", "MAX_UPLOAD_MB", "SITE_TIMEOUT")  # what .env says about these counts for every site that says nothing else
+PATIENCE = 30  # seconds that visitors are held back while a gate starts again, before they are told that nobody is there
 
 
 class FleetError(Exception):
@@ -65,6 +67,7 @@ class Child:
         self.process, self.console, self.brief, self.starts, self.error = None, 0, {}, [], ""
         self.key = secrets.token_urlsafe(32)
         self.folder = config.DATA / "sites" / site["id"]
+        self.door, self.answered = None, 0
 
     @property
     def running(self):
@@ -72,19 +75,39 @@ class Child:
 
     def environment(self):
         env = {key: value for key, value in os.environ.items() if key not in NOT_SHARED}
-        env.update({name: " " for name in NOT_SHARED})  # a space counts as set, so .env cannot fill it in
+        env.update({name: os.environ.get(name) or " " if name in FOR_ALL else " " for name in NOT_SHARED})  # a space counts as set, so .env cannot fill it in
         env.update({name: str(value) for name, value in (self.site.get("settings") or {}).items() if name in SETTINGS})
         env.update(PROTECT_URL=self.site["url"], SITE_NAME=self.site["name"], START_MODE=self.site.get("mode") or "observe", GATEWAY_HOST=config.SITES_HOST, GATEWAY_PORT=str(self.site["port"]),
-                   CONSOLE_HOST="127.0.0.1", CONSOLE_PORT=str(self.console), FEARLESS_DATA=str(self.folder), FEARLESS_EXPORTS=str(self.folder / "exports"), CHILD_KEY=self.key,
+                   CONSOLE_HOST="127.0.0.1", CONSOLE_PORT=str(self.console), FEARLESS_DATA=str(self.folder), FEARLESS_EXPORTS=str(self.folder / "exports"), CHILD_KEY=self.key, GATEWAY_SOCKET=str(self.door.fileno()) if self.door else "",
                    GITHUB_TOKEN_FILE=str(config.GITHUB_TOKEN_FILE), KEEP_HOST="1" if self.site.get("keep_host", True) else "0", PYTHONIOENCODING="utf-8")
         return env
+
+    def open_door(self):
+        """This process opens the port, and the site's process answers on it. While that one starts again, visitors
+        queue up here instead of being refused. Windows ties a port to one process, so there they are refused."""
+        if os.name == "posix" and not self.door:
+            door = socket.socket(socket.AF_INET6 if ":" in config.SITES_HOST else socket.AF_INET)
+            try:
+                door.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                door.bind((config.SITES_HOST, self.site["port"]))
+                door.listen(2048)
+                self.door = door
+            except OSError:  # the site's process will meet the same problem and say so
+                door.close()
+
+    def close_door(self):
+        if self.door:
+            self.door.close()
+            self.door = None
 
     async def start(self):
         self.folder.mkdir(parents=True, exist_ok=True)
         self.console, self.brief = free_port(), {}
+        self.open_door()
         self.starts = [at for at in self.starts if at > time.monotonic() - 300] + [time.monotonic()]
         with (self.folder / "output.txt").open("ab") as output:
-            self.process = await asyncio.create_subprocess_exec(sys.executable, "run.py", cwd=config.ROOT, env=self.environment(), stdin=asyncio.subprocess.PIPE, stdout=output, stderr=output)
+            self.process = await asyncio.create_subprocess_exec(sys.executable, "run.py", cwd=config.ROOT, env=self.environment(), stdin=asyncio.subprocess.PIPE, stdout=output, stderr=output,
+                                                                pass_fds=[self.door.fileno()] if self.door else ())
 
     def headers(self, user=("Fearless24", "admin")):
         return {"x-fearless24": "console", "x-fearless24-key": self.key, "x-fearless24-user": user[0].encode("ascii", "replace").decode(), "x-fearless24-role": user[1]}
@@ -95,6 +118,7 @@ class Child:
             reply = await self.fleet.http.get(f"http://127.0.0.1:{self.console}/api/brief", headers=self.headers(), timeout=4)
             self.brief = reply.json() if reply.status_code == 200 else {}
             self.error = "" if self.brief else f"answered {reply.status_code}"
+            self.answered = time.monotonic() if self.brief else self.answered
         except (httpx.HTTPError, ValueError) as error:
             self.brief, self.error = {}, type(error).__name__
 
@@ -111,6 +135,7 @@ class Child:
             except asyncio.TimeoutError:
                 self.process.kill()
                 await self.process.wait()
+        self.close_door()
 
     def public(self):
         return {**self.site, "up": bool(self.brief), "starting": self.running and not self.brief, "restarts": max(0, len(self.starts) - 1), "error": "" if self.running else self.last_words(), **{"brief": self.brief}}
@@ -139,6 +164,8 @@ class Fleet:
                         if child.starts:
                             log.warning("%s ended and is started again: %s", child.site["name"], child.last_words())
                         await child.start()
+                if child.door and time.monotonic() - max(child.answered, child.starts[0]) > PATIENCE:
+                    child.close_door()  # it does not come back. Better a clear error than a page that never loads
             await asyncio.gather(*[child.ask() for child in self.children.values() if child.running])
             if self.children:
                 self.store.emit("sites", self.public())
@@ -205,7 +232,7 @@ class Fleet:
 
     def write_caddyfile(self):
         """For the web server Caddy, which gets the certificates by itself and reads this file again whenever it changes."""
-        blocks = [f"{child.site['domain']} {{\n\treverse_proxy {config.SITES_NAME}:{child.site['port']}\n}}\n" for child in self.children.values() if child.site["domain"]]
+        blocks = [caddy(child.site) for child in self.children.values() if child.site["domain"]]
         head = "# Written by Fearless24 whenever a site is added. Changes made here are lost.\n"
         temporary = config.CADDYFILE.with_name(config.CADDYFILE.name + ".new")
         temporary.write_text(head + "\n" + "\n".join(blocks), encoding="utf-8", newline="\n")
@@ -239,15 +266,20 @@ def wait_for_end():
         pass
 
 
+def caddy(site, domain=""):
+    """Visitors who come while the gate starts again wait for it. Only requests that never got through are sent again."""
+    return (f"{domain or site['domain']} {{\n\treverse_proxy {config.SITES_NAME}:{site['port']} {{\n\t\tlb_try_duration {PATIENCE}s\n\t\tlb_try_interval 200ms\n\t\tflush_interval -1\n\t}}\n}}\n")
+
+
 def snippets(site, public_name="YOUR-SERVER"):
     """What the owner of a site has to change so that visitors arrive here."""
     domain = site["domain"] or "shop.example.com"
     inner = f"{config.SITES_NAME}:{site['port']}"
     return {
         "dns": f"{domain}.  300  IN  A  <address of {public_name}>",
-        "caddy": f"{domain} {{\n    reverse_proxy {inner}\n}}",
-        "nginx": (f"map $http_upgrade $connection_upgrade {{\n    default upgrade;\n    '' close;\n}}\nserver {{\n    listen 443 ssl;\n    server_name {domain};\n    client_max_body_size {config.MAX_UPLOAD // 1048576}m;\n    location / {{\n        proxy_pass http://{inner};\n        proxy_http_version 1.1;\n        proxy_buffering off;\n"
-                  "        proxy_set_header Host $host;\n        proxy_set_header X-Forwarded-For $remote_addr;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $connection_upgrade;\n    }\n}"),
+        "caddy": caddy(site, domain).replace("\t", "    ").strip(),
+        "nginx": (f"map $http_upgrade $connection_{site['port']} {{\n    default upgrade;\n    '' close;\n}}\nserver {{\n    listen 443 ssl;\n    server_name {domain};\n    ssl_certificate /etc/letsencrypt/live/{domain}/fullchain.pem;\n    ssl_certificate_key /etc/letsencrypt/live/{domain}/privkey.pem;\n    client_max_body_size {config.MAX_UPLOAD // 1048576}m;\n    location / {{\n        proxy_pass http://{inner};\n        proxy_http_version 1.1;\n        proxy_buffering off;\n"
+                  "        proxy_set_header Host $host;\n        proxy_set_header X-Forwarded-For $remote_addr;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $connection_" + f"{site['port']};\n    }}\n}}"),
     }
 
 

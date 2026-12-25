@@ -27,7 +27,7 @@ def masked(opcode, data, last=True, mask=True):
 class Chat:
     """A site that repeats what is said to it, and notes it."""
 
-    def __init__(self):
+    def __init__(self, host="127.0.0.1", port=0):
         self.said, self.heads, self.pings, self.open, self.refuse = [], [], 0, 0, False
         ready = threading.Event()
 
@@ -68,7 +68,7 @@ class Chat:
                 writer.close()
 
         async def main():
-            server = await asyncio.start_server(serve, "127.0.0.1", 0)
+            server = await asyncio.start_server(serve, host, port)
             self.port = server.sockets[0].getsockname()[1]
             ready.set()
             await asyncio.Event().wait()

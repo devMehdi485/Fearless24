@@ -49,5 +49,5 @@ def test_every_setting_is_explained():
     """Whoever installs this reads .env.example, not the code."""
     read = set(re.findall(r'_(?:get|int|list)\("(\w+)"', (ROOT / "fearless" / "config.py").read_text(encoding="utf-8")))
     explained = set(re.findall(r"^([A-Z]\w+)=", (ROOT / ".env.example").read_text(encoding="utf-8"), re.M))
-    internal = {"CHILD_KEY", "FEARLESS_DATA", "FEARLESS_EXPORTS", "A2AGENT_BASE_URL", "OPENROUTER_BASE_URL", "FEATHERLESS_BASE_URL", "GITHUB_API", "GITHUB_WEB"}
+    internal = {"CHILD_KEY", "GATEWAY_SOCKET", "FEARLESS_DATA", "FEARLESS_EXPORTS", "A2AGENT_BASE_URL", "OPENROUTER_BASE_URL", "FEATHERLESS_BASE_URL", "GITHUB_API", "GITHUB_WEB"}
     assert read - explained - internal == set() and explained <= read

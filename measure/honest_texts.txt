@@ -1,0 +1,138 @@
+Bonjour, je n'ai pas reçu mon colis ; pouvez-vous vérifier l'adresse ?
+Super produit, livraison rapide (2 jours), je recommande !!!
+J'hésite entre le "rouge" et le "bleu" ; lequel est mieux ?
+Le mode d'emploi n'est pas clair : étape 3 > étape 4 ?
+C'est l'idéal pour l'été & l'hiver
+Taille 38/40, couleur : noir ; matière = coton
+Merci d'appeler au 06 12 34 56 78 (après 18h)
+Ça ne marche pas... j'ai essayé d'éteindre && rallumer
+Rue de l'Église, bât. B ; code 12A4#
+12 bis, rue d'Alésia - 75014 Paris
+Hello, my order #10023 hasn't arrived; can you check?
+Works great; 5/5 would buy again
+The cable is too short (only 1.5m) and the plug doesn't fit
+Is it compatible with Windows 11 / macOS 14?
+My son's favorite toy! He plays with it all the time
+Sort of OK, but the time it takes to charge is too long
+Find me something under $50; more info please
+Who makes this? Set of 4 or 6?
+I'd like to print (A4) and fold the page
+Kill the noise: best headphones ever
+Watch strap broke after a week; date of purchase: 2026-03-01
+Can I pay by cash; or card only?
+Cat -- the best pet; dog -- second best
+Top quality, less than half the price; tail light included
+env. 30 cm; id. for the blue one
+Please echo my request to the manager
+Join us for dinner; host: Paul
+Less is more; more or less
+If exist other sizes, tell me
+for 2 in the garden (or 3)
+if not defined in the contract, who pays?
+Hola, ¿cuándo llega mi pedido? Gracias; un saludo
+¡Excelente! El tamaño es perfecto (talla M)
+Größe passt; Qualität "sehr gut"!
+Wann kommt die Lieferung? -- Danke
+Il prodotto è bellissimo; l'ho comprato per mia moglie
+Não gostei: veio com defeito (tela quebrada)
+O'Connor & Sons; D'Angelo's Pizza
+Jean-François d'Arc
+とても良い商品です。ありがとうございます（また買います）
+非常好！物流很快；包装完好
+Отличный товар; доставка быстрая
+شكرا جزيلا على الخدمة
+Zażółć gęślą jaźń; świetny produkt
+Ürün çok güzel; teşekkürler
+Vielen Dank für die schnelle Lieferung (nur 2 Tage)!
+N'hésitez pas à me contacter ; cordialement
+Meeting notes: 1) budget; 2) hiring; 3) office
+Room 4; 2nd floor (left) -- ring twice
+My email is ann.o'neil+shop@example.co.uk
+Price: 3 x 12.50 = 37.50 EUR
+x = 5; y = 10; x < y
+Score was 3-2 (after extra time)
+We need 10% off; else we go elsewhere
+A/B testing & CRO
+R&D dept.; C-level
+24/7 support?
+The function (red) (blue) works
+Select the best from our list
+I want to select a color from the table where you show them
+Union Square; select stores from May
+update your profile; delete the old one
+insert the coin; drop the box
+create a table for 6; group by family
+having 2 = lucky; having 3 = more lucky
+Order by 5pm; group by 4
+He said "OK" or "maybe"
+the "or" operator and 'and' operator
+Users' guide; owners' manual
+Rock'n'roll; '80s & '90s
+Tom's and Ann's; 'nuff said
+5'10" tall; 32" waist or 34"
+6" x 4" -- frame
+1/2 cup sugar; ¼ cup milk; ¾ cup water
+½ price; ¼ script
+«script» de théâtre ; « scène 2 »
+The script (act 2) alert: spoilers
+Please confirm (yes/no); prompt answer
+JavaScript developer (senior)
+Java, Python & Node.js; 5 years
+PHP/MySQL developer; Perl a plus
+C# / .NET; SQL Server
+I run Linux; bash is my shell
+How do I use curl; is wget better?
+python or ruby?; php; perl & python
+My CV: java.util experience, Spring Boot, Hibernate
+Learn SQL: SELECT, FROM and WHERE explained
+Sleep (8 hours) is important; benchmark (2024)
+system (kitchen) and exec (office) chairs
+print (A3); copy (A4)
+eval (test) of the product
+date(s): 12, 13 (Tues.)
+size(s): S, M
+colour(s) = red
+item(3)
+data: 12, 14, 18
+file: attached
+http://localhost of love
+https://www.example.com/shop?utm_source=mail&utm_medium=cpc&id=12
+https://youtu.be/dQw4w9WgXcQ?t=43
+www.example.org/a/b;c=1
+http://example.com/index.php?page=2
+https://example.com/a.jsp;jsessionid=ABC123
+ftp server down?
+mailto:ann@example.com
+[ ] milk [x] eggs [ ] bread
+(!) important (!!)
+!!!!! WOW !!!!!
+:-) ;-) :-( =) <3 ^_^
+\o/ yeah
+~5 minutes; ~10%
+>> read this <<
+-> see below <-
+*** SALE ***
+--- cut here ---
+#1 choice; #vintage #sale
+@ann please check
+$$$ too expensive $$$
+US$ (net) 45; $20 (used)
+€45 (HT); £30
+50% (half) {approx}
+{name}, {date}
+{red,blue,green}
+<ann@example.com>
+a <- b; c -> d
+<b>bold</b> text
+I <3 U
+5 < 6 > 4
+if a < b and c > d
+[link](https://example.com)
+![photo](photo.jpg)
+`code` and ``more``
+C:\Program Files\App\app.exe
+\\server\share\file.docx
+/home/ann/photos
+../photos/cat.jpg
+photo (1).jpg
+~/Documents

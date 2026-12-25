@@ -38,6 +38,7 @@ from starlette.routing import Route
 from . import config
 from .capture import browser_fingerprint, capture, redact, route_shape, sent_from, session_token, short_hash, tracked_address, trusted, unknown_proxy, visitor_address
 from .detect import Behaviour, Signal, inspect, sign_in, values_of
+from .lanes import Lanes
 from .leaks import Leaks
 from .proof import TOO_LATE
 
@@ -137,8 +138,7 @@ class Gateway:
         # The visitors' cookies are theirs. A client that remembered them would sign everybody in as the last visitor.
         no_cookies = CookieJar(DefaultCookiePolicy(allowed_domains=[]))
         # The demo shop drops a connection after an unhandled error, and reusing it would fail.
-        limits = httpx.Limits(max_connections=500, max_keepalive_connections=100 if live.remote else 0, keepalive_expiry=15)
-        self.http = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(config.SITE_TIMEOUT, connect=10, pool=10), limits=limits, cookies=no_cookies)
+        self.http = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(config.SITE_TIMEOUT, connect=10, pool=10), transport=Lanes(500, 100 if live.remote else 0, 15), cookies=no_cookies)
         for name in ("user-agent", "accept"):  # what a visitor leaves out stays out
             del self.http.headers[name]
         self.app = Starlette(routes=[Route("/{path:path}", self.handle, methods=METHODS)])

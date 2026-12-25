@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import logging
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -210,7 +211,10 @@ async def serve():
     print("  Agents:           " + (f"models on {config.LLM_PROVIDER}" if system.llm.enabled else "rules only (no model key in .env)" if system.llm.allowed
                                     else "rules only (MODELS_SEE_TRAFFIC is not set)"))
     print(f"  Event bus:        {system.bus.name}\n  Immune memory:    {system.memory.name}\n\n  Ctrl+C stops everything.\n", flush=True)
-    tasks = [asyncio.create_task(server.serve()) for server in servers]
+    tasks = []
+    for server in servers:
+        handed_over = [socket.socket(fileno=int(config.GATEWAY_SOCKET))] if config.GATEWAY_SOCKET and server.config.port == config.GATEWAY_PORT else None
+        tasks.append(asyncio.create_task(server.serve(sockets=handed_over)))
     if config.CHILD_KEY:
         ended, loop = asyncio.Event(), asyncio.get_running_loop()
         threading.Thread(target=lambda: (wait_for_end(), loop.call_soon_threadsafe(ended.set)), daemon=True).start()

@@ -60,7 +60,7 @@ services:
     mem_limit: 512m
 networks:
   front:
-    ipam: {config: [{subnet: 172.31.24.0/24}]}
+    ipam: {config: [{subnet: 172.31.24.0/24, ip_range: 172.31.24.128/25}]}  # so that nobody else is given the address of Caddy
 volumes:
   fearless24:
   caddyfile:
