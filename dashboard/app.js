@@ -37,8 +37,17 @@ const SCENARIOS = [
   ["recon", "Probing and bait"], ["agent_manipulation", "Fool our AI"],
   ["shoppers", "Honest shoppers"],
 ];
+const VIEWS = ["live", "code", "protection", "sites", "records"];
 const incidents = new Map();
 let selected = null, traffic = [], latest = null, shownDetail = "", rules = [], me = { needed: false, name: "", role: "" };
+let decoyLog = [], decoyVisitor = "", code = null, sites = [];
+// Which site and which part of the page are shown stands in the address, so that a reload or a link leads back there.
+const place = () => { const [, site, view] = location.hash.match(/^#\/([\w-]+)\/(\w+)$/) ?? []; return { site: site ?? "main", view: VIEWS.includes(view) ? view : "live" }; };
+const go = (site, view) => { location.hash = `#/${site}/${view}`; };
+// Everything about one site is asked from that site's own process. Accounts, the list of sites and GitHub belong to all of them.
+const SHARED = /^\/api\/(session|sites|second-factor|code\/(token|repositories|sign-in))(\/|$|\?)/;
+const of = (path) => place().site === "main" || SHARED.test(path) ? path : path.replace("/api/", `/api/sites/${place().site}/`);
+const safeLink = (url) => /^https?:\/\//.test(url ?? "") ? url : "";
 const remote = () => Boolean(latest?.site.remote);
 const mayDecide = () => me.role === "admin";
 const guard = (button) => {
@@ -48,13 +57,14 @@ const guard = (button) => {
 
 async function call(path, method = "POST", body) {
   const headers = { "x-fearless24": "console", ...(body ? { "content-type": "application/json" } : {}) };
-  const reply = await fetch(path, { method, headers, body: body && JSON.stringify(body) });
+  const reply = await fetch(of(path), { method, headers, body: body && JSON.stringify(body) });
   const data = await reply.json().catch(() => ({}));
   if (reply.status === 401 && path !== "/api/session") askToSignIn();
-  if (!reply.ok) throw new Error(data.detail || `Request failed (${reply.status})`);
+  if (reply.status === 403 && data.second_factor === "missing") go("main", "records");
+  if (!reply.ok) throw Object.assign(new Error(typeof data.detail === "string" ? data.detail : `Request failed (${reply.status})`), { data });
   return data;
 }
-let toastTimer, uploading = false;
+let toastTimer;
 function toast(text) {
   $("toast").textContent = text;
   $("toast").hidden = false;
@@ -73,7 +83,7 @@ function notices(status) {
   if (site.remote && !site.up) list.push(["critical", `${site.name} does not answer. Visitors see an error page.`]);
   if (problems.unknown_proxy) list.push(["critical", `All visitors seem to come from ${problems.unknown_proxy}, because this proxy is not listed in TRUSTED_PROXIES. Add it before you start protecting, or visitors are locked out together.`]);
   if (status.mode === "observe") {
-    list.push(["warning", "Observe mode: nothing is stopped. " + (totals.would_stop ? `${plural(totals.would_stop, "request")} would have been stopped since the start.` : "Attacks are reported here, and rules can be prepared.")]);
+    list.push(["warning", "Observe mode: nothing is stopped. " + (totals.would_stop ? `${plural(totals.would_stop, "request")} would have been stopped so far.` : "Attacks are reported here, and rules can be prepared.")]);
   }
   if (problems.own_errors) list.push(["critical", `${plural(problems.own_errors, "request")} could not be checked because of a defect in Fearless24, see its log.`]);
   if (status.bus.dropped) list.push(["serious", `${plural(status.bus.dropped, "request")} came too fast to be recorded. They were still checked.`]);
@@ -83,13 +93,11 @@ function notices(status) {
 function renderStatus(status) {
   latest = status;
   const real = status.site.remote;
-  $("site").textContent = status.site.name;
+  renderSwitcher();
   $("simulation").hidden = real;
-  $("dataset-upload").hidden = real;
-  if (real && $("dataset-note").dataset.real !== "1") {
-    $("dataset-note").dataset.real = "1";
-    $("dataset-note").textContent = "Turns captured attacks and honest traffic into labelled examples. They hold what visitors wrote, so they stay on this machine.";
-  }
+  $("autopilot").setAttribute("aria-pressed", status.autopilot);
+  $("autopilot").textContent = status.autopilot ? "Autopilot on" : "Autopilot off";
+  $("autopilot").disabled = !mayDecide();
   $("stopped-label").textContent = real ? "Stopped" : "Decoy";
   $("honeypot-title").textContent = real ? "Stopped visitors" : "Honeypot";
   for (const mode of ["observe", "protect"]) {
@@ -115,7 +123,8 @@ function renderStatus(status) {
   const agents = !llm.allowed ? "rules only, models may not see this site" : !llm.enabled ? "rules only, no model key" : llm.last_error ? `${llm.provider}, last call failed` : `${llm.provider}, ${llm.in_use}/${llm.units} ${llm.provider === "Featherless" ? "units" : "calls"} busy`;
   $("engines").replaceChildren(...[
     ["Agents", agents], ["Events", status.bus.engine], ["Memory", `${status.memory.engine}, ${plural(status.memory.size, "attack")}`],
-    ...(real ? [["Site", status.site.up ? "answers" : "does not answer"]] : [["Sandbox", status.sandbox.ready ? "Docker ready" : status.sandbox.detail], ["Shop", `version ${status.app_version}`]]),
+    ...(real ? [["Site", status.site.up ? "answers" : "does not answer"]] : [["Sandbox", status.sandbox.ready ? "Docker ready" : status.sandbox.detail], ["Shop", `version ${status.app_version}${status.deployed?.leaving ? ", the old one finishes its last answers" : ""}`]]),
+    ...(status.proofs?.proven || status.proofs?.inert ? [["Verdicts", `${status.proofs.proven} proven, ${status.proofs.inert} harmless, 95% within ${status.proofs.ms} ms`]] : []),
     ...(status.alerts.on ? [["Alerts", "on"]] : []), ...(llm.enabled && llm.per_day ? [["Model calls today", `${llm.today} of ${llm.per_day}`]] : []),
   ].map(([name, value]) => el("li", { title: name === "Agents" ? llm.last_error : "" }, name + " ", el("b", {}, value))));
 
@@ -128,10 +137,8 @@ function renderStatus(status) {
   $("traffic-note").textContent = `${real ? status.site.name : "Shop"} on port ${status.gateway_port}`;
   renderLocked(status.quarantined);
   for (const button of $("scenarios").children) button.disabled = status.running.includes(button.dataset.name);
-  for (const id of ["reset", "dataset-export"]) guard($(id));
+  guard($("reset"));
   if (!mayDecide()) for (const button of $("scenarios").children) button.disabled = true;
-  $("dataset-upload").disabled = uploading || !status.adaption || !mayDecide();
-  $("dataset-upload").title = status.adaption ? "" : "Set ADAPTION_API_KEY in .env first";
   renderChart(status);
 }
 
@@ -200,7 +207,7 @@ function renderIncidents() {
   const focused = document.activeElement?.dataset?.incident;
   $("incidents").replaceChildren(...items.map((item) => {
     const button = el("button", { on: () => { selected = item.id; renderIncidents(); renderDetail(); } },
-      el("span", { class: "row" }, el("span", { class: "title" }, item.title), el("span", { class: "quiet" }, item.id)),
+      el("span", { class: "row" }, el("span", { class: "title" }, item.title), el("span", { class: "quiet nowrap" }, item.id)),
       el("code", {}, `${item.method} ${item.route}`),
       el("span", { class: "row" }, pill(item.status), el("span", { class: "quiet" }, `${plural(item.count, "request")}, risk ${item.score}`)));
     button.dataset.incident = item.id;
@@ -215,9 +222,33 @@ function diffView(diff) {
     class: line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@") ? "meta" : line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "" }, line || " ")));
 }
 
+// The way of an attack through Fearless24, as far as it got.
+function pipeline(item, inCode) {
+  const watched = latest?.mode === "observe" && !item.stopped, proof = item.proof?.verdict, patch = item.patch, live = ["patched", "shielded"].includes(item.status), out = item.status === "dismissed";
+  const steps = [["Seen", "done", `risk ${item.score}`],
+    item.stopped ? ["Contained", "done", remote() ? "refused" : "in the decoy"] : ["Contained", out ? "none" : "wait", out ? "no attack" : watched ? "only observed" : "not certain yet"],
+    proof === "proven" ? ["Proven", "done", item.proof.seconds ? `${item.proof.seconds} s in the sandbox` : "in the sandbox"] : inCode?.level === "proven" ? ["Proven", "done", "on a copy of your project"]
+      : item.code_fix === "looking" ? ["Proven", "now", "on a copy of your project"] : proof === "inert" ? ["Proven", "none", "harmless"] : ["Proven", "none", remote() ? (code?.repository ? "no copy could be tried" : "needs the repository") : "not replayed"],
+    patch ? ["Fixed", "done", patch.kind === "rule" ? "rule tested" : "patch tested"] : item.status === "patching" ? ["Fixed", "now", "being written"] : ["Fixed", item.status === "needs_attention" ? "bad" : "none", item.status === "needs_attention" ? "needs a person" : out ? "" : "nothing to fix"],
+    live ? ["Live", "done", patch?.kind === "rule" ? "rule in force" : "without downtime"] : item.status === "patch_ready" ? ["Live", "wait", "waits for you"] : ["Live", "none", ""]];
+  if (remote() && (inCode || code?.repository)) {
+    const pull = inCode?.pull_request;
+    steps.push(pull ? ["Pull request", "done", `number ${pull.number}, ${pull.state}`] : inCode ? ["Pull request", ["writing", "testing"].includes(inCode.status) ? "now" : "wait", FIX[inCode.status]?.[0].toLowerCase() ?? ""] : item.code_fix === "looking" ? ["Pull request", "now", "being prepared"] : ["Pull request", "none", item.code_fix === "none" ? "place not found" : ""]);
+  }
+  const words = { done: "done", now: "in progress", wait: "waiting", bad: "failed", none: "not reached" };
+  return el("ol", { class: "pipeline", "aria-label": "What happened to this attack" }, ...steps.map(([name, state, note]) => el("li", { class: state }, el("b", {}, name), el("span", { class: "hidden" }, ` ${words[state]}. `), el("span", { class: "quiet" }, note))));
+}
+const logText = (log) => (Array.isArray(log) ? log : [log]).map((line) => (typeof line === "string" ? line : `→ ${line.request}\n← ${line.status}, ${plural(line.bytes, "byte")}${line.outcome || line.note ? ", " + (line.outcome || line.note) : ""}`)).join("\n");
+function proofLog(proof) {
+  const words = { proven: ["The attack works on a copy of the site", "critical"], inert: ["Harmless on a copy of the site", "good"], unclear: ["The sandbox had no verdict", "warning"] }[proof.verdict];
+  return [el("h3", {}, "Proof"), el("p", {}, el("span", { class: "pill " + words[1] }, words[0]), " ", el("span", { class: "quiet" }, proof.reason)),
+    ...(proof.log?.length ? [el("details", { class: "log" }, el("summary", {}, "What the sandbox did"), el("pre", { class: "text", tabIndex: 0 }, logText(proof.log)))] : [])];
+}
+
 function renderDetail() {
   const item = incidents.get(selected);
-  const fingerprint = item ? JSON.stringify(item) + latest?.github + latest?.mode + me.role : "";
+  const inCode = item && code?.fixes.find((fix) => fix.id === item.code_fix);
+  const fingerprint = item ? JSON.stringify(item) + JSON.stringify(inCode ?? "") + latest?.github + latest?.mode + me.role : "";
   if (fingerprint === shownDetail) return;
   shownDetail = fingerprint;
   if (!item) {
@@ -233,11 +264,11 @@ function renderDetail() {
     }));
     return guard(button);
   };
-  const file = (name, label) => el("a", { class: "button", href: `/api/incidents/${item.id}/files/${name}` }, label);
+  const file = (name, label) => el("a", { class: "button", href: of(`/api/incidents/${item.id}/files/${name}`) }, label);
   const verdict = item.verdict, body = [];
   body.push(el("h2", {}, item.title), el("div", { class: "facts" }, pill(item.status),
     el("span", {}, "Target ", el("b", {}, `${item.method} ${item.route}`)), el("span", {}, "Risk ", el("b", {}, `${item.score}/100`)),
-    el("span", {}, "From ", el("b", {}, [...new Set(item.actors.map((actor) => actor.ip))].slice(0, 6).join(", ")))));
+    el("span", {}, "From ", el("b", {}, [...new Set(item.actors.map((actor) => actor.ip))].slice(0, 6).join(", ")))), pipeline(item, inCode));
 
   if (item.status === "patch_ready" && isRule) {
     body.push(el("div", { class: "callout" }, el("b", {}, "This rule passed its tests. Review it, then decide."),
@@ -269,6 +300,8 @@ function renderDetail() {
       el("p", { class: "quiet" }, `${verdict.verdict}, ${verdict.confidence}% confident. Written by ${verdict.engine}. ${verdict.note ?? ""}`));
     if (verdict.kill_chain.length) body.push(el("h3", {}, "Kill chain"), el("ol", { class: "chain" }, ...verdict.kill_chain.map((step) => el("li", {}, el("span", {}, step.stage), el("span", {}, step.evidence)))));
   }
+  if (item.proof) body.push(...proofLog(item.proof));
+  if (inCode) body.push(el("h3", {}, "Fix in the code"), ...fixView(inCode));
   if (patch) {
     body.push(el("h3", {}, isRule ? "Tests of the rule" : "Sandbox checks"), el("ul", { class: "checks" }, ...patch.steps.map((step) => el("li", {},
       el("span", { class: "pill " + (step.ok ? "good" : "critical") }, step.ok ? "Pass" : "Fail"), el("span", {}, step.name), el("span", { class: "quiet" }, step.detail)))),
@@ -307,7 +340,9 @@ function renderLocked(visitors) {
   if (!visitors.length) nothing($("locked"), "Nobody is locked out.");
 }
 async function loadAudit() {
-  const { audit } = await call("/api/audit", "GET");
+  const { audit, intact, entries, broken_at } = await call("/api/audit", "GET");
+  $("audit-state").replaceChildren(el("span", { class: "pill " + (intact ? "good" : "critical") }, intact ? `Nobody has changed this list. ${plural(entries, "entry").replace("entrys", "entries")}, all seals fit.`
+    : `This list was changed outside of Fearless24${broken_at ? ", from " + new Date(broken_at * 1000).toLocaleString([], { hour12: false }) + " on" : ""}. Compare it with your last export.`));
   table($("audit"), ["Time", "Who", "What", "Detail"], audit.map((entry) => [new Date(entry.at * 1000).toLocaleString([], { hour12: false }), entry.who, wide(entry.action), wide(entry.detail)]));
   if (!audit.length) nothing($("audit"), "Nobody has decided anything yet.");
 }
@@ -318,7 +353,13 @@ function table(node, headings, rows) {
     el("tbody", {}, ...rows.map((row) => el("tr", {}, ...row.map((cell) => (cell instanceof HTMLTableCellElement ? cell : el("td", { class: "fixed" }, cell ?? "")))))));
 }
 const wide = (...content) => el("td", { class: "wide" }, ...content);
-function renderHoneypot(entries) {
+function renderHoneypot(all = decoyLog) {
+  decoyLog = all;
+  const visitors = new Map();
+  for (const entry of all) visitors.set(entry.ip, (visitors.get(entry.ip) ?? 0) + 1);
+  if (!visitors.has(decoyVisitor)) decoyVisitor = "";
+  $("trapped").replaceChildren(...(visitors.size > 1 ? [["", all.length], ...visitors].slice(0, 13).map(([ip, count]) => el("button", { "aria-pressed": ip === decoyVisitor, on: () => { decoyVisitor = ip; renderHoneypot(); } }, `${ip || "All"} (${count})`)) : []));
+  const entries = all.filter((entry) => !decoyVisitor || entry.ip === decoyVisitor);
   table($("honeypot"), ["Time", "Address", "Did what", "Technique", "Answered by"], entries.map((entry) => [
     clock(entry.at), entry.ip, wide(el("code", {}, `${entry.method} ${entry.path}`), " ", el("span", { class: "quiet" }, entry.detail === "{}" ? "" : entry.detail)), wide(entry.technique), wide(entry.answered_by)]));
   if (!entries.length) nothing($("honeypot"), remote() ? "Visitors show up here once a request of theirs was stopped." : "Attackers show up here once they are moved to the decoy.");
@@ -345,13 +386,46 @@ async function load() {
   if (!incidents.has(selected)) selected = null;
   traffic = state.traffic;
   rules = state.rules;
-  renderStatus(state.status); renderRules(); renderIncidents(); renderDetail(); renderHoneypot(state.honeypot); renderTraffic();
+  code = state.code;
+  if (place().site === "main") sites = state.sites;
+  else sites = (await call("/api/sites", "GET")).sites;
+  renderStatus(state.status); renderRules(); renderIncidents(); renderDetail(); renderHoneypot(state.honeypot); renderTraffic(); renderCode(); renderSites(); renderTraining(state.dataset);
+  if (state.status.empty && place().view === "live") go("main", "sites");
 }
+// --- finding one's way -------------------------------------------------------------------
+let shownSites = "";
+function renderSwitcher() {
+  const own = latest && place().site === "main" ? latest.site.name : $("site").options[0]?.textContent ?? "Main site";
+  const list = [["main", latest?.empty && place().site === "main" ? "No site yet" : own], ...sites.map((site) => [site.id, site.name])], key = JSON.stringify([list, place().site]);
+  if (key === shownSites) return;
+  shownSites = key;
+  $("site").replaceChildren(...list.map(([id, name]) => el("option", { value: id, selected: id === place().site }, name)));
+}
+let shownPlace = "";
+function show() {
+  const { site, view } = place();
+  for (const part of document.querySelectorAll(".view")) part.hidden = part.dataset.view !== view;
+  for (const link of $("views").children) {
+    link.href = `#/${site}/${link.dataset.view}`;
+    if (link.dataset.view === view) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
+  }
+  $("summary-link").href = of("/api/summary?days=30");
+  $("export-link").href = of("/api/audit/export");
+  if (shownPlace && shownPlace !== site) { incidents.clear(); selected = pickedFinding = null; shownDetail = shownLocked = shownCode = ""; connect(); }
+  shownPlace = site;
+  if (view === "records") { loadAudit().catch(() => {}); loadAccount().catch(() => {}); }
+  if (view === "live" && latest) requestAnimationFrame(() => renderChart(latest));
+}
+addEventListener("hashchange", show);
+$("site").addEventListener("change", () => go($("site").value, place().view === "sites" ? "live" : place().view));
 let feed = null;
 function connect() {
   feed?.close();
-  feed = new EventSource("/api/stream");
-  feed.addEventListener("rules", (event) => { rules = JSON.parse(event.data); renderRules(); if ($("audit-box").open) loadAudit().catch(() => {}); });
+  feed = new EventSource(of("/api/stream"));
+  feed.addEventListener("rules", (event) => { rules = JSON.parse(event.data); renderRules(); if (place().view === "records") loadAudit().catch(() => {}); });
+  feed.addEventListener("code", (event) => { code = JSON.parse(event.data); renderCode(); renderDetail(); });
+  feed.addEventListener("sites", (event) => { sites = JSON.parse(event.data); renderSwitcher(); renderSites(); });
+  feed.addEventListener("dataset", (event) => renderTraining(JSON.parse(event.data)));
   feed.addEventListener("status", (event) => renderStatus(JSON.parse(event.data)));
   feed.addEventListener("honeypot", (event) => renderHoneypot(JSON.parse(event.data)));
   feed.addEventListener("traffic", (event) => { traffic.unshift(JSON.parse(event.data)); traffic.length = Math.min(traffic.length, 200); trafficSoon(); });
@@ -377,7 +451,8 @@ async function start() {
   try { me = await call("/api/session", "GET"); } catch { setTimeout(start, 3000); return; }
   $("user").textContent = me.name && me.needed ? `${me.name}${me.role === "viewer" ? ", may look only" : ""}` : "";
   $("sign-out").hidden = !(me.needed && me.name);
-  if (me.needed && !me.name) askToSignIn(); else connect();
+  if (me.second_factor_missing) { go("main", "records"); show(); return; }
+  if (me.needed && !me.name) askToSignIn(); else { show(); connect(); }
 }
 $("sign-in").addEventListener("cancel", (event) => event.preventDefault());
 $("sign-in-form").addEventListener("submit", async (event) => {
@@ -386,12 +461,16 @@ $("sign-in-form").addEventListener("submit", async (event) => {
   button.disabled = true;
   $("sign-in-error").textContent = "";
   try {
-    await call("/api/session", "POST", { name: form.elements.name.value, password: form.elements.password.value });
+    await call("/api/session", "POST", { name: form.elements.name.value, password: form.elements.password.value, code: form.elements.code.value });
     form.reset();
+    $("code-field").hidden = true;
     $("sign-in").close();
     shownLocked = shownDetail = "";
     await start();
-  } catch (error) { $("sign-in-error").textContent = error.message; } finally { button.disabled = false; }
+  } catch (error) {
+    $("sign-in-error").textContent = error.message;
+    if (error.data?.code_needed) { $("code-field").hidden = false; form.elements.code.focus(); }
+  } finally { button.disabled = false; }
 });
 $("sign-out").addEventListener("click", async () => { await call("/api/session", "DELETE").catch(() => {}); location.reload(); });
 for (const [mode, question] of [["protect", "Start protecting? From now on attacks are stopped before they reach the site."], ["observe", "Only observe? From now on nothing is stopped, not even known attacks."]]) {
@@ -409,7 +488,12 @@ $("lookup").addEventListener("submit", async (event) => {
     $("found").hidden = false;
   } catch (error) { $("found").hidden = true; toast(error.message); }
 });
-$("audit-box").addEventListener("toggle", () => $("audit-box").open && loadAudit().catch((error) => toast(error.message)));
+$("autopilot").addEventListener("click", attempt(() => $("autopilot"), async () => {
+  const on = !latest.autopilot;
+  if (on && !confirm(remote() ? "Switch the autopilot on? Rules that passed their tests take effect without asking you." : "Switch the autopilot on? Patches that passed their tests go live without asking you.")) return;
+  latest.autopilot = (await call("/api/autopilot", "POST", { on })).autopilot;
+  toast(on ? "Proven fixes go live by themselves from now on." : "Every fix waits for you again.");
+}));
 $("scenarios").replaceChildren(...SCENARIOS.map(([name, label]) => {
   const button = el("button", { class: name === "everything" ? "primary" : "" }, label);
   button.dataset.name = name;
@@ -423,19 +507,5 @@ $("reset").addEventListener("click", attempt(() => $("reset"), async () => {
   if (!confirm("Reset the demo? This deletes all incidents, the immune memory and deployed patches. Exported files stay.")) return;
   await call("/api/reset"); selected = null; await load(); toast("The shop is vulnerable again and the memory is empty.");
 }));
-$("dataset-export").addEventListener("click", attempt(() => $("dataset-export"), async () => {
-  const data = await call("/api/dataset/export");
-  $("dataset-note").textContent = `${plural(data.examples, "example")} written to ${data.file} (${data.attacks} attacks, ${data.honest} honest).`;
-}));
-$("dataset-upload").addEventListener("click", attempt(() => $("dataset-upload"), async () => {
-  if (!confirm("Upload the exported dataset to your Adaption account?")) return;
-  uploading = true;
-  $("dataset-note").textContent = "Uploading to Adaption. This can take a minute.";
-  try {
-    const data = await call("/api/dataset/upload");
-    $("dataset-note").textContent = data.rows === null ? `Uploaded to Adaption as dataset ${data.dataset_id}, which is still being read.`
-      : `Adaption read ${plural(data.rows, "example")} into dataset ${data.dataset_id}.`;
-  } catch (error) { $("dataset-note").textContent = "The upload did not work."; throw error; } finally { uploading = false; }
-}));
 addEventListener("resize", () => latest && renderChart(latest));
-start();
+addEventListener("DOMContentLoaded", start);

@@ -11,7 +11,7 @@
   <header>
     <div class="brand">
       <h1>Fearless24</h1>
-      <span id="site" class="quiet"></span>
+      <label class="site"><span class="hidden">Site</span><select id="site"></select></label>
       <span id="threat" class="pill">Connecting</span>
     </div>
     <div class="account">
@@ -19,14 +19,20 @@
         <button id="mode-observe" aria-pressed="false" title="Watch only. Every visitor reaches the site.">Observe</button>
         <button id="mode-protect" aria-pressed="false" title="Stop attacks before they reach the site.">Protect</button>
       </div>
+      <button id="autopilot" class="toggle" aria-pressed="false" title="On: a fix that passed its tests goes live without a person. Off: every fix waits for you.">Autopilot</button>
       <span id="user" class="quiet"></span>
       <button id="sign-out" class="plain" hidden>Sign out</button>
     </div>
     <ul id="engines" aria-label="Engines"></ul>
+    <nav id="views" aria-label="Views">
+      <a data-view="live">Live</a><a data-view="code">Code <span id="code-count" class="count" hidden></span></a><a data-view="protection">Protection</a>
+      <a data-view="sites">Sites <span id="sites-count" class="count" hidden></span></a><a data-view="records">Records</a>
+    </nav>
   </header>
 
   <main>
     <ul id="notices" class="notices" role="status"></ul>
+    <div class="view" data-view="live">
     <section class="overview" aria-label="Overview">
       <div class="card health">
         <h2>Health</h2>
@@ -69,6 +75,33 @@
 
     <section class="logs">
       <div class="card">
+        <div class="card-head"><h2 id="honeypot-title">Honeypot</h2><span class="quiet" id="honeypot-note"></span></div>
+        <div id="trapped" class="chips" role="group" aria-label="Visitors in the decoy"></div>
+        <div class="scroll"><table id="honeypot"></table></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Live traffic</h2><span class="quiet" id="traffic-note"></span></div>
+        <div class="scroll"><table id="traffic"></table></div>
+      </div>
+    </section>
+
+    </div>
+
+    <div class="view" data-view="code" hidden>
+      <section class="card" id="repository" aria-label="Repository"></section>
+      <section class="work">
+        <div class="card">
+          <div class="card-head"><h2>Weak places</h2><span class="quiet" id="findings-note"></span></div>
+          <ul id="findings" class="incidents"></ul>
+          <p id="no-findings" class="empty"></p>
+        </div>
+        <article class="card" id="finding" aria-live="polite"></article>
+      </section>
+    </div>
+
+    <div class="view" data-view="protection" hidden>
+    <section class="logs">
+      <div class="card">
         <div class="card-head"><h2>Rules</h2><span class="quiet">In front of the site, page by page</span></div>
         <div class="scroll"><table id="rules"></table></div>
       </div>
@@ -84,43 +117,45 @@
       </div>
     </section>
 
-    <section class="logs">
-      <div class="card">
-        <div class="card-head"><h2 id="honeypot-title">Honeypot</h2><span class="quiet" id="honeypot-note"></span></div>
-        <div class="scroll"><table id="honeypot"></table></div>
-      </div>
-      <div class="card">
-        <div class="card-head"><h2>Live traffic</h2><span class="quiet" id="traffic-note"></span></div>
-        <div class="scroll"><table id="traffic"></table></div>
-      </div>
-    </section>
+    </div>
 
-    <section class="card" aria-label="Decisions and reports">
-      <div class="card-head">
-        <h2>Decisions of people</h2>
-        <a class="button" href="/api/summary?days=30">Summary of 30 days</a>
-      </div>
-      <details id="audit-box"><summary>Show who decided what</summary><div class="scroll"><table id="audit"></table></div></details>
-    </section>
+    <div class="view" data-view="sites" hidden>
+      <section class="card" id="wizard" aria-label="Protect a site"></section>
+      <section class="card">
+        <div class="card-head"><h2>Protected sites</h2><button id="add-site" class="primary">Protect a site</button></div>
+        <ul id="sites" class="sites"></ul>
+        <p id="no-sites" class="empty" hidden></p>
+      </section>
+      <section class="card" id="guide" aria-label="Send visitors here" hidden></section>
+    </div>
 
-    <section class="card simulate" aria-label="Training data">
-      <div>
-        <h2>Training data</h2>
-        <p class="quiet" id="dataset-note">Turns captured attacks and honest traffic into labelled examples for improving Sentinel with Adaption.</p>
-      </div>
-      <div class="buttons"><button id="dataset-export">Export dataset</button><button id="dataset-upload" class="plain">Upload to Adaption</button></div>
-    </section>
+    <div class="view" data-view="records" hidden>
+      <section class="card" aria-label="Decisions and reports">
+        <div class="card-head">
+          <h2>Decisions</h2>
+          <div class="actions"><a class="button" id="summary-link">Summary of 30 days</a><a class="button" id="export-link">Export all decisions</a></div>
+        </div>
+        <p id="audit-state"></p>
+        <div class="scroll"><table id="audit"></table></div>
+      </section>
+      <section class="card" id="account" aria-label="Accounts"></section>
+      <section class="card" id="training" aria-label="Training data"></section>
+    </div>
   </main>
   <dialog id="sign-in">
     <form id="sign-in-form">
       <h2>Sign in to Fearless24</h2>
       <label>Name <input name="name" autocomplete="username" required></label>
       <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+      <label id="code-field" hidden>Code of your authenticator app <input name="code" autocomplete="one-time-code" inputmode="numeric" maxlength="20"></label>
       <p id="sign-in-error" role="alert"></p>
       <button class="primary">Sign in</button>
     </form>
   </dialog>
   <div id="toast" role="status" hidden></div>
   <script src="app.js"></script>
+  <script src="code.js"></script>
+  <script src="records.js"></script>
+  <script src="sites.js"></script>
 </body>
 </html>

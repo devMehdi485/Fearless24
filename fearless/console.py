@@ -25,7 +25,8 @@ from .github import DeviceSignIn, GitHubError
 
 PAGES = config.ROOT / "dashboard"
 EXPORT_FILES = {"report.md", "fix.patch", "pull-request.md", "rule.json", "evidence.json"}
-OPEN = {"/", "/app.js", "/style.css", "/healthz", "/api/session"}  # what somebody needs to sign in
+PAGE_FILES = ("app.js", "code.js", "sites.js", "records.js", "style.css")
+OPEN = {"/", *("/" + name for name in PAGE_FILES), "/healthz", "/api/session"}  # what somebody needs to sign in
 COOKIE = "fearless24_console"
 
 
@@ -55,6 +56,10 @@ class Token(BaseModel):
 
 class Switch(BaseModel):
     on: bool
+
+
+class Price(BaseModel):
+    credits: float
 
 
 class Site(BaseModel):
@@ -120,7 +125,9 @@ def build(system):
             "github": bool((config.GITHUB_REPO or guardian.connection) and guardian.token()), "autopilot": policy.autopilot, "adaption": bool(config.ADAPTION_API_KEY) and not remote,
             "gateway_port": config.GATEWAY_PORT, "mode": policy.mode, "problems": gateway.problems,
             "site": {"name": config.SITE_NAME, "remote": remote, "url": config.PROTECT_URL, "up": gateway.site_up}, "empty": remote and not config.PROTECT_URL,
-            "alerts": {"on": bool(system.alerts.url), "last_error": system.alerts.last_error},
+            "proofs": {**system.prover.tally, "ms": round(sorted(gateway.held_back)[int(len(gateway.held_back) * 0.95)]) if gateway.held_back else None} if system.prover else None,
+            "deployed": None if remote else {"drained": system.live.drained["requests"], "cut": system.live.drained["cut"], "leaving": len(system.live.leaving)},
+            "connections": sum(gateway.open.values()), "alerts": {"on": bool(system.alerts.url), "last_error": system.alerts.last_error},
         }
 
     @app.get("/healthz")
@@ -183,7 +190,7 @@ def build(system):
 
     @app.get("/api/state")
     async def state():
-        return {"status": status(), "rules": policy.rules, "code": guardian.public(), "sites": fleet.public() if fleet else [], "incidents": [store.public(item) for item in store.incidents.values()],
+        return {"status": status(), "rules": policy.rules, "code": guardian.public(), "sites": fleet.public() if fleet else [], "dataset": store.get("dataset") or {}, "incidents": [store.public(item) for item in store.incidents.values()],
                 "traffic": list(store.traffic)[:80], "honeypot": list(system.honeypot.log)[:80]}
 
     @app.get("/api/stream")
@@ -523,18 +530,48 @@ def build(system):
         running[name] = asyncio.create_task(play())
         return {"started": name}
 
+    @app.get("/api/dataset")
+    async def training_state():
+        return store.get("dataset") or {}
+
     @app.post("/api/dataset/{action}")
-    async def training_data(action: str):
-        if action == "export":
-            return dataset.export(store, config.EXPORTS / "sentinel-dataset.jsonl")
-        if action == "upload":
-            if remote:
-                raise HTTPException(409, "These examples hold what real visitors wrote. They stay on this machine.")
-            try:
-                return await asyncio.to_thread(dataset.upload, config.EXPORTS / "sentinel-dataset.jsonl")
-            except dataset.UploadError as error:
-                raise HTTPException(409, str(error))
-        raise HTTPException(404, "No such action")
+    async def training_data(request: Request, action: str, given: Price | None = None):
+        """The way of the examples: export, upload, price, improve, follow, check. Each step is remembered, so a restart loses nothing."""
+        known, who = store.get("dataset") or {}, request.state.user[0]
+        exported, improved = config.EXPORTS / "sentinel-dataset.jsonl", config.EXPORTS / "sentinel-improved.jsonl"
+        if remote and action not in ("export", "check"):
+            raise HTTPException(409, "These examples hold what real visitors wrote. They stay on this machine.")
+        needed = {"estimate": "dataset_id", "improve": "price", "follow": "result_id", "check": "exported"}.get(action)
+        if needed and not known.get(needed):
+            raise HTTPException(409, {"dataset_id": "Upload the examples first", "price": "Ask for the price first", "result_id": "Nothing is being improved", "exported": "Export the examples first"}[needed])
+        try:
+            if action == "export":
+                known = {"exported": dataset.export(store, exported) | {"at": time.time()}}  # new examples, so what Adaption has is old
+                await asyncio.to_thread(improved.unlink, missing_ok=True)
+            elif action == "upload":
+                found = await asyncio.to_thread(dataset.upload, exported)
+                known = {"exported": known.get("exported") or {}, **found, "uploaded_at": time.time()}
+                store.audit(who, "sent the training examples to Adaption", f"{(known['exported'] or {}).get('examples', '?')} examples, dataset {found['dataset_id']}")
+            elif action == "estimate":
+                known["price"] = await asyncio.to_thread(dataset.estimate, known["dataset_id"])
+            elif action == "improve":
+                if known.get("result_id"):
+                    raise HTTPException(409, "This is running already, or done")
+                if given is None or given.credits != known["price"]["credits"]:
+                    raise HTTPException(409, "Confirm the price that is shown")
+                known |= await asyncio.to_thread(dataset.improve, known["dataset_id"], given.credits)
+                store.audit(who, "started an improvement run at Adaption", f"about {given.credits:g} credits")
+            elif action == "follow":
+                known["result"] = await asyncio.to_thread(dataset.follow, known["result_id"], improved)
+            elif action == "check":
+                known["check"] = await asyncio.to_thread(dataset.check, improved if (known.get("result") or {}).get("done") and improved.exists() else exported)
+            else:
+                raise HTTPException(404, "No such action")
+        except dataset.UploadError as error:
+            raise HTTPException(409, str(error))
+        store.put("dataset", known)
+        store.emit("dataset", known)
+        return known
 
     @app.post("/api/reset")
     async def reset():
@@ -547,7 +584,7 @@ def build(system):
 
     @app.get("/{name:path}")
     async def page(name: str):
-        if name not in ("", "app.js", "style.css"):
+        if name not in ("", *PAGE_FILES):
             raise HTTPException(404)
         return FileResponse(PAGES / (name or "index.html"))
 

@@ -205,7 +205,7 @@ class Store:
         with self.db:
             for table in ("incidents", "quarantine", "hours"):
                 self.db.execute(f"DELETE FROM {table}")
-            self.db.execute("DELETE FROM settings WHERE name IN ('rules', 'habits', 'last_incident', 'totals')")
+            self.db.execute("DELETE FROM settings WHERE name IN ('rules', 'habits', 'last_incident', 'totals', 'dataset')")
         self.hour.clear()
         self.incidents.clear()
         self.traffic.clear()

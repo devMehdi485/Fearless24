@@ -245,7 +245,7 @@ def snippets(site, public_name="YOUR-SERVER"):
     return {
         "dns": f"{domain}.  300  IN  A  <address of {public_name}>",
         "caddy": f"{domain} {{\n    reverse_proxy {inner}\n}}",
-        "nginx": (f"server {{\n    listen 443 ssl;\n    server_name {domain};\n    client_max_body_size {config.MAX_UPLOAD // 1048576}m;\n    location / {{\n        proxy_pass http://{inner};\n        proxy_http_version 1.1;\n        proxy_buffering off;\n"
+        "nginx": (f"map $http_upgrade $connection_upgrade {{\n    default upgrade;\n    '' close;\n}}\nserver {{\n    listen 443 ssl;\n    server_name {domain};\n    client_max_body_size {config.MAX_UPLOAD // 1048576}m;\n    location / {{\n        proxy_pass http://{inner};\n        proxy_http_version 1.1;\n        proxy_buffering off;\n"
                   "        proxy_set_header Host $host;\n        proxy_set_header X-Forwarded-For $remote_addr;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $connection_upgrade;\n    }\n}"),
     }
 
