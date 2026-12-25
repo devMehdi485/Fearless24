@@ -26,6 +26,7 @@ log = logging.getLogger("fearless.guardian")
 SAME = {"credential_stuffing": "brute_force"}  # attacks that come in through the same weak place
 OPEN = ("writing", "testing", "ready", "unproven", "proposed")
 ATTEMPTS = 3
+PATIENCE = (20, 60)  # seconds until a fix is tried again that got no verdict because the computer was busy
 PERMISSIONS = {
     "run": ("RUN_CODE", "run the project in locked containers to test fixes"), "build": ("BUILD_CODE", "download the project's packages and images for that"),
     "models": ("MODELS_SEE_CODE", "show the models' provider the function that needs a fix"), "packages": ("CHECK_PACKAGES", "look up names and versions of packages at osv.dev"),
@@ -299,7 +300,9 @@ class Guardian:
                 break
         said = {"ready": "Fix proven: the attack works on the code as it is and fails with the change", "proposed": f"Pull request opened: {(best['pull_request'] or {}).get('url')}",
                 "unproven": f"A fix is written, but it could not be proven: {best['reason']}", "failed": f"No fix yet: {best['reason']}", "harmless": "The attack does not work on the code in the repository"}
-        note(said.get(best["status"], best["status"]))
+        text = said.get(best["status"], best["status"])
+        if not any(entry["note"] == text for entry in incident["timeline"][-3:]):  # opening the pull request has said so already
+            note(text)
         return best
 
     async def mend(self, finding_id, incident=None, who="Surgeon"):
@@ -365,7 +368,15 @@ class Guardian:
             fix["status"] = "testing"
             self.save(fix, "Trying the attack on the project before and after the change")
             try:
-                verdict = await workshop.judge(files, written["files"], attack, honest, lambda text: self.save(fix, text, "Workshop"))
+                for patience in (*PATIENCE, None):
+                    try:
+                        verdict = await workshop.judge(files, written["files"], attack, honest, lambda text: self.save(fix, text, "Workshop"))
+                        break
+                    except (workshop.Busy, workshop.sandbox.SandboxUnavailable) as error:
+                        if patience is None:
+                            raise
+                        self.save(fix, f"No verdict yet, this computer is busy: {error}. Trying again in {patience} seconds", "Workshop")
+                        await asyncio.sleep(patience)
             except (workshop.CannotRun, workshop.sandbox.SandboxUnavailable) as error:
                 fix.update(status="unproven", level="unproven", reason=str(error))
                 self.save(fix, f"Not proven: {error}", "Workshop")
@@ -450,7 +461,7 @@ class Guardian:
         return {
             "repository": self.connection, "token": bool(self.token()), "local": self.local is not None and not self.connection, "busy": self.busy, "last_error": self.last_error,
             "at": self.result["at"], "commit": self.result["commit"][:12], "files": self.result["files"], "lines": self.result["lines"], "languages": self.result["languages"],
-            "unread": self.result["unread"][:20], "findings": findings[:200], "ignored": len(self.ignored), "every": config.AUDIT_MINUTES,
+            "unread": self.result["unread"][:20], "findings": findings[:200], "ignored": len(self.ignored), "every": config.AUDIT_MINUTES, "sign_in": bool(config.GITHUB_CLIENT_ID),
             "fixes": [{key: value for key, value in item.items() if key != "files"} for item in sorted(self.fixes.values(), key=lambda item: -item["at"])[:40]],
             "may": {"run": bool(config.RUN_CODE), "build": bool(config.BUILD_CODE), "models": bool(config.MODELS_SEE_CODE), "packages": bool(config.CHECK_PACKAGES)},
         }

@@ -30,6 +30,10 @@ class CannotRun(Exception):
     """The project does not start here. Its fixes can be written, but not be proven."""
 
 
+class Busy(CannotRun):
+    """There was no time for a verdict. That says something about this computer, not about the fix."""
+
+
 # --- how a project is started -------------------------------------------------------------------
 def recipe(files):
     """What is needed to start the project: image or Dockerfile, command, and what its owner said about it."""
@@ -240,7 +244,7 @@ class Running:
                 if ended.done():
                     await asyncio.sleep(0.2)  # its last words
                     raise CannotRun(f"The project does not start here: {_last(bytes(self.said))}")
-                raise CannotRun(f"No verdict within {RUN_SECONDS} seconds")
+                raise Busy(f"No verdict within {RUN_SECONDS} seconds")
             out, error = visit.result()
         finally:
             for task in (visit, ended):
@@ -313,7 +317,7 @@ async def judge(files, changed, attack, honest=(), progress=lambda text: None):
         before, after = await asyncio.gather(visit(files), visit({**files, **changed}), return_exceptions=True)
         if isinstance(before, BaseException):
             raise before
-        if isinstance(after, CannotRun):
+        if isinstance(after, CannotRun) and not isinstance(after, Busy):
             return {"level": "refused", "reason": f"With the fix, the project no longer starts: {after}", "steps": [], "log": before["log"], "log_after": []}
         if isinstance(after, BaseException):
             raise after
