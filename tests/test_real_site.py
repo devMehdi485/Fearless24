@@ -92,8 +92,9 @@ def test_passwords_of_forms_are_never_kept(place):
 
 
 def test_observing_stops_nobody_and_says_what_it_would_have_done(place):
-    for number in range(25):  # what readers of this site look for
-        assert place.visitor(f"192.0.2.{20 + number}").get("/find", params={"words": f"Article {number}"}).status_code == 200
+    readers = [place.visitor(f"192.0.2.{20 + number}") for number in range(5)]
+    for number in range(310):  # what readers of this site look for
+        assert readers[number % 5].get("/find", params={"words": f"Article {number}"}).status_code == 200
     thief = place.visitor("203.0.113.5")
     assert "REAL-SECRET-OF-awa" in thief.get("/find", params={"words": THEFT}).text  # the hole is real, and nothing is in the way yet
     found = incident(place, "sqli", "patch_ready")
@@ -113,7 +114,7 @@ def test_an_approved_rule_stops_what_no_signature_knows(place):
     act(place, f"/api/incidents/{found['id']}/approve")
     act(place, "/api/mode/protect")
     before = len(place.site.seen)
-    odd = place.visitor("203.0.113.6").get("/find", params={"words": "zzz'||(SELEC%54 1)||'"})
+    odd = place.visitor("203.0.113.6").get("/find", params={"words": "zzz'||version()||'"})
     assert odd.status_code == 403 and len(place.site.seen) == before  # it never reached the site
     assert place.visitor("192.0.2.60").get("/find", params={"words": "Article 7"}).status_code == 200
     rule = next(rule for rule in place.console.get("/api/rules").json()["rules"] if rule["kind"] == "field")

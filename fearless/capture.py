@@ -166,27 +166,41 @@ def mask(value):
     return re.sub(r"\w", "x", str(value))[:200]
 
 
+KEPT_TEXT, KEPT_VALUES = 8000, 500  # of one request, for the incident, the console and the agents
+
+
 def redact(captured, signals):
     """Returns the request and its signals as they may be stored, shown and given to a model.
 
-    Secrets never get that far, unless the field itself carries an attack that is certain."""
+    Secrets never get that far, unless the field itself carries an attack that is certain. Of an endless request
+    only the start and the evidence are kept."""
     proof = {signal.name for signal in signals if signal.score >= config.TRAP_AT}
+    evidence = {signal.name: signal.value for signal in reversed(signals) if signal.where in ("query", "form", "json")}
+    trail = {".".join(parts[:length]) for name in evidence if name for parts in [name.split(".")] for length in range(1, len(parts) + 1)}
+    room = [KEPT_VALUES]
 
     def clean(node, prefix=""):
-        if isinstance(node, dict):
-            return {key: hide(key, value, f"{prefix}.{key}" if prefix else str(key)) for key, value in node.items()}
-        return [hide("", value, f"{prefix}.{index}" if prefix else str(index)) for index, value in enumerate(node)]
+        named = isinstance(node, dict)
+        kept = {}
+        for key, value in node.items() if named else enumerate(node):
+            name = f"{prefix}.{key}" if prefix else str(key)
+            if room[0] > 0 or name in trail:
+                room[0] -= 1
+                kept[key[:200] if named else key] = hide(key if named else "", value, name)
+        return kept if named else list(kept.values())
 
     def hide(key, value, name):
         if is_secret(key) and value not in (None, "") and not any(item == name or item.startswith(name + ".") for item in proof):
             return "[redacted]"
+        if isinstance(value, str) and len(value) > KEPT_TEXT:
+            return evidence.get(name) or f"{value[:1000]} [{len(value)} characters]"
         return clean(value, name) if isinstance(value, (dict, list)) else value
 
     stored = {**captured, **{part: clean(captured[part]) for part in ("query", "form", "json") if isinstance(captured.get(part), (dict, list))}}
     stored["headers"] = {name: value.split("?")[0] if name == "referer" else value for name, value in captured["headers"].items()}
     if "text" in captured:  # nobody can tell what is secret in it, so it is only kept as evidence
         suspicious = any(signal.where == "text" for signal in signals)
-        stored["text"] = captured["text"][:8000] if suspicious else f"[{len(captured['text'])} characters]"
+        stored["text"] = captured["text"][:KEPT_TEXT] if suspicious else f"[{len(captured['text'])} characters]"
     kept = [Signal(signal.attack_type, signal.score, signal.reason, signal.where, signal.name, mask(signal.value))
             if signal.name not in proof and any(is_secret(part) for part in signal.name.split(".")) else signal for signal in signals]
     return stored, kept

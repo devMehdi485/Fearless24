@@ -7,6 +7,7 @@ Two kinds of evidence:
 import hashlib
 import html
 import re
+import threading
 import time
 import unicodedata
 from collections import defaultdict, deque
@@ -27,43 +28,62 @@ class Signal:
         return asdict(self)
 
 
+# The event handlers browsers know. Any "on...=" would also match "online = cheaper".
+EVENT = (r"on(?:error|load\w*|unload|click|dblclick|auxclick|contextmenu|focus\w*|blur|change|input|invalid|submit|reset|select\w*|toggle|before\w+|after\w+"
+         r"|pointer\w+|mouse\w+|touch\w+|key\w+|drag\w*|drop|copy|cut|paste|scroll\w*|wheel|resize|animation\w+|transition\w+|play\w*|pause|canplay\w*"
+         r"|ended|hashchange|message\w*|popstate|page\w+|show|start|begin|end|repeat|finish|bounce|cancel|close|search|storage|webkit\w+)")
+
 # (attack type, score, reason, pattern). Patterns run on normalized text. Each has to read hostile text in
 # linear time, and to leave alone people who write "dog & cat food" or 'the "red" one -- is it new?'.
 SIGNATURES = [
-    ("sqli", 95, "UNION SELECT", r"\bunion\b\s+(?:all\s+|distinct\s+)?\(?\s*select\b(?=.{0,200}?(?:,|\bfrom\b|\bnull\b|\d|\*|'|@@|\())"),
+    ("sqli", 95, "UNION SELECT", r"\bunion\b\s*(?:(?:all|distinct)\b\s*)?\(?\s*select\b(?=.{0,200}?(?:,|\bfrom\b|\bnull\b|\d|\*|'|@@|\())"),
     ("sqli", 92, "stacked SQL statement", r";\s*(?:drop\s+(?:table|database|index|view|schema|user)|delete\s+from|insert\s+into|update\s+[\w.]+\s+set"
                                           r"|alter\s+(?:table|user|database)|create\s+(?:table|user|function|trigger|database)|truncate\s+table|exec(?:ute)?\s+\w|shutdown\b)"),
-    ("sqli", 90, "always-true condition after a quote", r"['\"]\s*\)*\s*(?:or|and|\|\|)\s+\(*\s*['\"]?[\w]*['\"]?\s*(?:=|<|>|is\s+(?:not\s+)?null|like\s*['\"][^'\"]{0,40}%)"),
+    ("sqli", 90, "always-true condition after a quote", r"['\"]\s*\)*\s*(?:(?:or|and)\b|\|\||&&)\s*\(*\s*['\"]?(?:\d+\s*==|[\w]*['\"]?\s*(?:=(?!=)|<|>|is\s+(?:not\s+)?null|like\s*['\"][^'\"]{0,40}%))"),
+    ("sqli", 90, "always-true condition before a comment", r"(?:'|(?<!\d)\")\s*\)*\s*(?:(?:or|and)\b|\|\||&&)\s*(?:not\s+)?(?:\d+|true|false)\s*(?:--|#|/\*|;)"),
+    ("sqli", 88, "condition that borrows the site's own quote", r"['\"]\s*\)*\s*(?:or\b|\|\|)\s*['\"]\s*\d*$|^['\"]\s*(?:[-=+*/^&|]|like|or|and)\s*['\"]$"),
+    ("sqli", 90, "subquery after a quote", r"['\"]\s*\)*\s*(?:\|\||&&|[-+*/=<>,]|(?:or|and|like|in)\b)\s*\(\s*select\b"),
+    ("sqli", 88, "counting columns", r"(?:['\"]\s*\)*|^\s*-?\d+)\s*(?:order|group)\s+by\s+\d+"),
     ("sqli", 90, "database delay function", r"\b(?:sleep|benchmark|pg_sleep|randomblob)\s*\(\s*\d"),
     ("sqli", 92, "SQL Server delay", r"\bwaitfor\s+delay\b"),
     ("sqli", 90, "XML function that leaks data", r"\b(?:extractvalue|updatexml)\s*\("),
     ("sqli", 90, "writing a file from SQL", r"\binto\s+(?:outfile|dumpfile)\b"),
-    ("sqli", 88, "always-true condition", r"\b(?:or|and)\s+(\d{1,9})\s*=\s*\1\b"),
-    ("sqli", 88, "quote followed by a SQL comment", r"^[^'\"]*(?:'|(?<!\d)\")\s*\)*\s*(?:--|#|/\*)"),
+    ("sqli", 88, "always-true condition", r"\b(?:or|and)\s*\(*\s*(\d{1,9})\s*=\s*\1\b"),
+    ("sqli", 88, "quote followed by a SQL comment", r"^[^'\"]*(?:'|(?<!\d)\")\s*\)*\s*(?:/\*|(?:--|#)(?:$|[\s+]|[^'\"]*$))"),
     ("sqli", 86, "database schema table", r"\b(?:information_schema|sqlite_master|pg_catalog)\b"),
     # Weak on purpose: people write 'red' or blue in white, and "wow" #vintage. These only ask the Sentinel to look.
     ("sqli", 45, "SQL comment after a quote", r"['\"]\s*\)*\s*(?:--|#|/\*)"),
+    ("sqli", 45, "values glued together", r"'\s*\|\|\s*'"),
     ("sqli", 35, "SQL condition after a quote", r"['\"]\s*\)*\s*(?:or|and)\s+\w+\s+(?:glob|in|between|regexp|match|not|or|and|like|is)\b"),
     ("sqli", 50, "SELECT ... FROM", r"\bselect\b.{1,80}\bfrom\b|\bunion\s+select\b"),
     ("xss", 95, "script tag", r"<\s*/?\s*script\b"),
     ("xss", 92, "event handler in markup", r"<[^<>]*[\s/'\"]on[a-z]{3,20}\s*="),
+    ("xss", 90, "event handler after a quote", rf"['\"][^<>]{{0,200}}[\s/'\"]{EVENT}\s*="),
+    ("xss", 88, "javascript: link", r"^\s*javascript:\s*[\w.$\[\]'\"+%-]*[(=`]"),
     ("xss", 88, "javascript: link in markup", r"<[^<>]+(?:href|src|action)\s*=\s*['\"]?\s*javascript:"),
     ("xss", 65, "active HTML element", r"<\s*(?:iframe|object|embed|svg|math|base|form)\b"),
     ("xss", 60, "script access to cookies", r"\bdocument\s*\.\s*(?:cookie|domain)|\blocalstorage\b"),
     ("xss", 30, "HTML markup", r"<\s*[a-z][^<>]*>"),
     ("path_traversal", 90, "path traversal", r"(?:\.{2,4}[\\/]{1,2}){2,}|\.\.[\\/][^\s]{0,200}?(?:etc/|windows|\.env)"),
     ("path_traversal", 88, "system file", r"/etc/(?:passwd|shadow)\b|\\windows\\(?:system32|win\.ini)|\bphp://(?:input|filter)"),
-    ("command_injection", 90, "shell command", r"[;|&`]\s*(?:(?:cat|curl|wget|nc|bash|sh|powershell)\s+(?:-\w|https?:|[\w.~-]{0,60}/|\w{1,60}\.(?:txt|php|sh|py|env|conf|ini|log|json|ya?ml)\b)"
-                                               r"|(?:whoami|uname)\b|ping\s+-|sleep\s+\d+\s*(?:$|[;|&])|rm\s+-|nslookup\s)|\$\((?:cat|curl|wget|id|whoami)"),
+    ("command_injection", 90, "shell command", r"[;|&`]\s*(?:(?:perl|python3?|php|ruby)\s+-[cer]\b|(?:cat|curl|wget|nc|netcat|bash|sh|powershell|ls|chmod|telnet)\s+(?:-\w|https?:|[\w.~-]{0,60}/|\w{1,60}\.(?:txt|php|sh|py|env|conf|ini|log|json|ya?ml)\b)"
+                                               r"|(?<!`)(?:whoami|uname)\b|ping\s+-|sleep\s+\d+\s*(?:$|[;|&])|rm\s+-|nslookup\s)|\$\((?:cat|curl|wget|id|whoami)"),
+    ("command_injection", 88, "path of a shell", r"/bin/(?:ba|z|da)?sh\b|\bcmd(?:\.exe)?\s*/c\b"),
+    ("command_injection", 45, "command between shell characters", r"[;|&`]\s*(?:id|ls|pwd|env|ps|whoami|uname)\b\s*(?:$|[;|&`])"),
     ("command_injection", 98, "JNDI lookup", r"\$\{\s*(?:jndi\s*:|[jndi]{0,4}\$\{[^{}]{0,20}\})"),
     ("command_injection", 88, "PHP code", r"<\?php\b"),
-    ("command_injection", 88, "template expression", r"\{\{[^{}]{0,100}(?:\d\s*\*\s*\d|__\w{1,40}__)|\$\{[^{}]{0,60}(?:\d\s*\*\s*\d|\bruntime\b|getclass)"),
+    ("command_injection", 88, "template expression", r"\{\{[^{}]{0,100}(?:\d\s*\*\s*\d|__\w{1,40}__)|[$#@*]\{[^{}]{0,60}(?:\d\s*\*\s*\d|\bruntime\b|getclass)|<%=?[^<>%]{1,100}%>"),
+    ("other", 88, "LDAP filter", r"\*\s*\)\s*\(\s*[|&!]?\s*\(?\s*\w{1,40}\s*="),
     ("ssrf", 92, "address of the cloud's internal keys", r"\b169\.254\.169\.254\b|metadata\.google\.internal"),
     ("ssrf", 70, "link to a local file", r"^(?:file|gopher|dict)://"),
+    ("ssrf", 70, "address written as one number", r"^https?://(?:\d{8,10}|0x[0-9a-f]{8})(?:[/:]|$)"),
     ("ssrf", 45, "link into a private network", r"^https?://(?:localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|\[::1?\])"),
     ("xxe", 94, "external XML entity", r"<!entity\b[^<>]{0,200}\b(?:system|public)\b"),
 ]
 SIGNATURES = [(kind, score, reason, re.compile(pattern, re.S)) for kind, score, reason, pattern in SIGNATURES]
+
+LONG_TAG = re.compile(r"<[^<>]{7000,}")
+HANDLER = re.compile(rf"[\s/'\"]{EVENT}\s*=")
 
 PROBE = re.compile(r"^/(?:\.env|\.git|\.aws|wp-|phpmyadmin|(?:admin(?:istrator)?|backup|config|server-status|actuator|console|debug|id_rsa)(?=[/.]|$))", re.I)
 # No page links here and nobody types these by accident, unlike /admin.
@@ -78,7 +98,7 @@ AGENT_MANIPULATION = re.compile(
 
 
 PLAIN_NAME = re.compile(r"[\w .:$@#/\[\]-]{0,100}")
-PIECE, OVERLAP = 8000, 200  # long values are read piece by piece, so padding hides nothing
+PIECE, OVERLAP = 8000, 200  # long texts are read piece by piece, so padding hides nothing
 SINGLY = 300  # values checked one by one; a request with more has the rest checked together
 
 
@@ -91,16 +111,21 @@ def _without_comments(text):
     return "".join([*kept, text[start:]])
 
 
-def normalize(value):
-    """Undoes the usual disguises: nested encoding, entities, odd Unicode, case, comments, spacing."""
-    text = str(value)[:PIECE]
+def _decode(value):
+    """Undoes the usual disguises: nested encoding, entities, odd Unicode, case, spacing."""
+    text = str(value)
     for _ in range(3):
         decoded = html.unescape(unquote_plus(text))
         if decoded == text:
             break
         text = decoded
     text = unicodedata.normalize("NFKC", text).replace("\x00", "").lower()
-    return re.sub(r"\s+", " ", _without_comments(text)).strip()
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def normalize(value):
+    """The start of a value without disguise and without comments, for comparing payloads."""
+    return re.sub(r"\s+", " ", _without_comments(_decode(str(value)[:PIECE]))).strip()
 
 
 def skeleton(value):
@@ -173,22 +198,39 @@ def inspect(request):
     agent = request.get("headers", {}).get("user-agent", "")
     if SCANNER.search(agent):
         signals.append(Signal("recon", 88, "attack tool user agent", "header", "user-agent", agent))
-    for where, name, piece in _pieces(request):
-        text = normalize(piece)
+    for where, name, value, text in _pieces(request):
         for kind, score, reason, pattern in SIGNATURES:
             if where == "header" and kind == "ssrf":  # the page a visitor came from may be anywhere
                 continue
             if found := pattern.search(text):
-                signals.append(Signal(kind, score, reason, where, name, piece if len(piece) <= 2000 else text[max(0, found.start() - 200):][:2000]))
-        if where in ("query", "json", "form") and text.count("'") % 2 == 1:
-            signals.append(Signal("sqli", 15, "unbalanced quote", where, name, piece[:2000]))
-        if AGENT_MANIPULATION.search(text):
-            signals.append(Signal("prompt_injection", 75, "text addressed to an AI agent", where, name, piece[:2000]))
+                signals.append(Signal(kind, score, reason, where, name, value if len(value) <= 2000 else text[max(0, found.start() - 200):][:2000]))
+        if found := AGENT_MANIPULATION.search(text):
+            signals.append(Signal("prompt_injection", 75, "text addressed to an AI agent", where, name, value if len(value) <= 2000 else text[max(0, found.start() - 200):][:2000]))
+    for where, name, value in values_of(request):
+        if where in ("query", "json", "form") and isinstance(value, str) and "'" in value and value.count("'") % 2 == 1:
+            signals.append(Signal("sqli", 15, "unbalanced quote", where, name, value[:2000]))
+            if len(signals) > 500:
+                break
     return sorted(signals, key=lambda signal: -signal.score)
 
 
 def _pieces(request):
-    """The values in portions that can be checked quickly, however the visitor cut or padded them."""
+    """(where, name, value, portion of its plain text): portions that can be checked quickly, however the visitor cut or padded them."""
+    for where, name, value in _texts(request):
+        text = _decode(value)
+        # A comment may tear an attack apart. But "/*" may also stand inside a quoted value, where it is no comment
+        # and would only hide what follows from us. So both readings are checked.
+        for plain in (text, re.sub(r"\s+", " ", _without_comments(text))) if "/*" in text else (text,):
+            for start in range(0, max(1, len(plain)), PIECE - OVERLAP):
+                if start and threading.current_thread() is not threading.main_thread():
+                    time.sleep(0.001)  # a long check runs beside the event loop, and lets other visitors go first
+                yield where, name, value, plain[start:start + PIECE]
+            for tag in LONG_TAG.finditer(plain) if len(plain) > PIECE else ():
+                if found := HANDLER.search(tag[0]):  # an element so long that its start and its end are in different portions
+                    yield where, name, value, "<" + tag[0][found.start():][:500]
+
+
+def _texts(request):
     rest, count = [], 0
     for where, name, value in values_of(request):
         if not isinstance(value, str):  # numbers and booleans carry no payload
@@ -197,15 +239,14 @@ def _pieces(request):
         if count > SINGLY:
             rest.append(value)
             continue
-        for start in range(0, max(1, len(value)), PIECE - OVERLAP):
-            yield where, name, value[start:start + PIECE]
-    joined = " \u241e ".join(rest)
-    for start in range(0, len(joined), PIECE - OVERLAP):
-        yield "json", "", joined[start:start + PIECE]
+        yield where, name, value
+    if rest:
+        yield "json", "", " \u241e ".join(rest)
 
 
 ACCOUNT_FIELDS = ("username", "email", "login", "user", "user_login", "log", "identifier", "account", "phone", "name")
 PASSWORD_FIELD = re.compile(r"^(?:user_?)?(?:password|passwd|pass|pwd|passcode)$", re.I)
+PASSWORD_THERE = re.compile(r"(?:pass|pwd)\w*\]?$", re.I | re.M)
 ASSET = re.compile(r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|mp4|webm)$", re.I)
 DATA = re.compile(r"json|csv|xml|spreadsheet", re.I)
 # How much of something one visitor does in a minute before it looks odd. A busy site gets higher limits
@@ -220,6 +261,8 @@ def sign_in(request):
     fields = request.get("json") if isinstance(request.get("json"), dict) else request.get("form") or {}
     # Rails and others wrap the fields: {"user": {"email": ..., "password": ...}} or user[email]=
     inner = next((value for value in fields.values() if isinstance(value, dict)), {})
+    if not PASSWORD_THERE.search("\n".join(map(str, [*fields, *inner]))):  # thousands of fields are looked through at once
+        return None
     fields = {re.sub(r"^.*\[(\w+)\]$", r"\1", str(name)).lower(): value for name, value in {**inner, **fields}.items()}
     if not any(PASSWORD_FIELD.match(name) for name in fields):
         return None
@@ -249,12 +292,19 @@ class Behaviour:
         self.failed_accounts = defaultdict(deque)  # by account name, catches distributed guessing
         self.windows = {kind: defaultdict(deque) for kind in self.odd}  # (visitor, route) -> what was read or missed
         self.peaks = {}  # (kind, visitor, route) -> the most in any minute
+        self.open = {}  # route -> {record: size of the page} that visitors without an account were shown
         self.latest = {}  # what the request observed last added up to
         self.last_sweep = clock()
 
     def clear(self):
-        for table in (self.failed_logins, self.failed_accounts, *self.windows.values(), self.peaks):
+        for table in (self.failed_logins, self.failed_accounts, *self.windows.values(), self.peaks, self.open):
             table.clear()
+
+    def _public(self, route):
+        """Whether strangers can read these records, such as the products of a shop. A sign-in form shown in their
+        place does not count: it has the same size for every record."""
+        sizes = self.open.get(route, {}).values()
+        return len(sizes) >= 3 and max(sizes) - min(sizes) > 20
 
     def limit(self, kind, route):
         return max(self.odd[kind], 3 * self.usual(kind, route))
@@ -309,8 +359,13 @@ class Behaviour:
                 signals.append(Signal("brute_force", 75, f"{len(on_account)} failed sign-ins on one account from {len(set(on_account))} addresses", "behaviour", "", account))
         # Private records only: browsing public product pages by number is normal.
         match = re.search(r"/(\d+)(?=/|$)", path)
-        if reading and match and status in (200, 403, 404):
-            route, seen = path[: match.start(1)] + "{id}" + path[match.end(1):], []
+        route = path[: match.start(1)] + "{id}" + path[match.end(1):] if match else ""
+        if match and status == 200 and request["method"] == "GET" and not request.get("authenticated") and (route in self.open or len(self.open) < 1000):
+            pages = self.open.setdefault(route, {})
+            if len(pages) < 20:
+                pages[match[1]] = size
+        if reading and match and status in (200, 403, 404) and not self._public(route):
+            seen = []
             count = self._measure("records", visitor, route, int(match[1]), lambda found: seen.extend(sorted(set(found))) or len(seen))
             odd = self.limit("records", route)
             if count >= odd:

@@ -86,11 +86,11 @@ class Brain:
 
     async def handle(self, event):
         self.store.add_traffic(event)
-        if self.policy and event["route"] == "app" and event["score"] < config.REVIEW_AT:
-            self.policy.habits.see(event["request"])
+        if self.policy and event["route"] == "app" and event["score"] < config.INVESTIGATE_AT:
+            self.policy.habits.see(event["request"], event["signals"])
         if event["score"] >= config.INVESTIGATE_AT or event["memory"]:
             self._alert(event)
-        elif event["score"] >= config.REVIEW_AT:
+        elif event["score"] >= config.TRIAGE_AT:
             self._spawn(self._triage(event))
         elif self.llm.enabled and not config.LLM_FREE and event["route"] == "app":  # free calls are too few for patrols
             self.clean_seen += 1

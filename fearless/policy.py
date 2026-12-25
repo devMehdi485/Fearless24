@@ -19,11 +19,14 @@ MODES = ("observe", "protect")
 FIELDS = ("query", "json", "form")  # parts of a request with named fields
 ENOUGH = 20  # honest examples needed before anything is concluded from them
 # What honest visitors were seen to write in a field, from strict to loose. None of these can carry an injection.
+# The number says how many examples it takes: after twenty searches without an apostrophe, O'Neill may still come.
 SHAPES = [
-    ("a number", r"-?\d{1,18}"),
-    ("one word of letters, digits, dots, dashes and @", r"[\w.@+-]{0,200}"),
-    ("words without quotes, brackets or other code characters", r"[\w\s.,@+:!?€$%/°-]{0,500}"),
+    ("a number", r"-?\d{1,18}", ENOUGH),
+    ("one word of letters, digits, dots, dashes and @", r"[\w.@+-]{0,200}", 100),
+    ("words without quotes, brackets or other code characters", r"[\w\s.,@+:!?€$%/°-]{0,500}", 300),
 ]
+# From how weak a sign on a rule refuses a field, from strict to loose.
+SIGNS = [(config.REVIEW_AT, "at the first sign of this attack"), (35, "at a clear sign of this attack"), (config.INVESTIGATE_AT, "when it probably carries this attack")]
 MEASURES = {"brute_force": "failed sign-ins", "idor": "records", "exfiltration": "kilobytes"}
 
 
@@ -42,22 +45,26 @@ class Habits:
     def _field(method, path, where, name):
         return f"{method} {route_shape(path)} {where} {name.split('#')[0]}"
 
-    def see(self, request):
-        """Counts, for each field of an honest request, which of the SHAPES its value fits."""
+    def see(self, request, signals=()):
+        """Counts, for each field of an honest request, which of the SHAPES its value fits and which weak signs it gave."""
         for where, name, value in values_of(request):
             key = self._field(request["method"], request["path"], where, name)
             if where not in FIELDS or not isinstance(value, str) or value in ("", "[redacted]") or (key not in self.fields and len(self.fields) >= self.FIELDS):
                 continue
-            counts = self.fields.setdefault(key, [0] * (len(SHAPES) + 1))
-            counts[-1] += 1
-            for index, (_, shape) in enumerate(SHAPES):
-                counts[index] += re.fullmatch(shape, value) is not None
+            field = self.fields.setdefault(key, {"seen": 0, "fits": [0] * len(SHAPES), "signs": {}})
+            field["seen"] += 1
+            for index, (_, shape, _) in enumerate(SHAPES):
+                field["fits"][index] += re.fullmatch(shape, value) is not None
+            for signal in signals:
+                if (signal["where"], signal["name"]) == (where, name):
+                    field["signs"][signal["attack_type"]] = max(signal["score"], field["signs"].get(signal["attack_type"], 0))
             self.changed = True
 
-    def shape(self, method, path, where, name):
-        """The strictest of the SHAPES that every honest value of this field fits, once there were enough of them."""
-        counts = self.fields.get(self._field(method, path, where, name), [0])
-        return [SHAPES[index] for index, count in enumerate(counts[:-1]) if count == counts[-1]] if counts[-1] >= ENOUGH else [], counts[-1]
+    def field(self, method, path, where, name, attack_type):
+        """What a rule for this field may ask for without stopping anybody seen so far: shapes, signs, and from how many examples."""
+        field = self.fields.get(self._field(method, path, where, name), {"seen": 0, "fits": [0] * len(SHAPES), "signs": {}})
+        shapes = [(label, shape) for (label, shape, needed), fits in zip(SHAPES, field["fits"]) if fits == field["seen"] >= needed]
+        return shapes, [(least, words) for least, words in SIGNS if field["signs"].get(attack_type, 0) < least], field["seen"]
 
     def learn(self, kind, route, peak):
         key = f"{kind} {route_shape(route)}"
@@ -139,7 +146,7 @@ class Policy:
                 continue
             if rule["allow"] and value and not re.fullmatch(rule["allow"], value):
                 return value
-            if any(signal.attack_type == rule["attack_type"] and signal.score >= config.REVIEW_AT
+            if any(signal.attack_type == rule["attack_type"] and signal.score >= rule["least"]
                    and (signal.where, signal.name.split("#")[0]) == (where, rule["name"]) for signal in signals):
                 return value
         return None
@@ -163,7 +170,7 @@ class Policy:
 
     def _honest(self, incident, history):
         actors = {(actor["ip"], actor["client"]) for actor in incident["actors"]}
-        return [event for event in history if event["route"] == "app" and event["score"] < config.REVIEW_AT and not event.get("would_stop")
+        return [event for event in history if event["route"] == "app" and event["score"] < config.INVESTIGATE_AT and not event.get("would_stop")
                 and (event["ip"], event["client"]) not in actors
                 and (event["request"]["method"], route_shape(event["request"]["path"])) == (incident["method"], route_shape(incident["path"]))]
 
@@ -179,24 +186,32 @@ class Policy:
         name = spot["name"].split("#")[0]
         attacks = [value for request in incident["requests"] for where, field, value in values_of(request)
                    if (where, field.split("#")[0]) == (spot["where"], name) and isinstance(value, str)]
-        shapes, seen = self.habits.shape(incident["method"], incident["path"], spot["where"], name)
-        label, allow = next(((label, shape) for label, shape in shapes if not any(re.fullmatch(shape, value) for value in attacks)), ("", None))
-        title = f"{name} on {incident['method']} {common['route']} " + (f"may only hold {label}" if allow else "is refused at the first sign of this attack")
-        rule = self._rule(kind="field", title=title, allow=allow, where=spot["where"], name=name, **common)
+        shapes, signs, seen = self.habits.field(incident["method"], incident["path"], spot["where"], name, incident["attack_type"])
+        # The strictest rule that no honest visitor has ever broken.
+        for words, allow, least in [*((f"may only hold {label}", shape, config.REVIEW_AT) for label, shape in shapes if not any(re.fullmatch(shape, value) for value in attacks)),
+                                    *((f"is refused {words}", None, least) for least, words in signs)]:
+            rule = self._rule(kind="field", title=f"{name} on {incident['method']} {common['route']} {words}", allow=allow, least=least, where=spot["where"], name=name, **common)
+            result = self._result(rule, self._try(rule, incident, attacks, honest), max(len(honest), seen))
+            if "rule" in result:
+                break
+        return result
+
+    def _try(self, rule, incident, attacks, honest):
+        """Replays the attack, its disguises and the honest requests against a rule."""
+        name, where = rule["name"], rule["where"]
 
         def stops(value, request=None):
-            request = {"method": incident["method"], "path": incident["path"], "headers": {}, "authenticated": False, spot["where"]: self._nest(spot["where"], name, value)}
+            request = {"method": incident["method"], "path": incident["path"], "headers": {}, "authenticated": False, where: self._nest(where, name, value)}
             return self.breaks(rule, request, inspect(request)) is not None
 
         caught = sum(map(stops, attacks))
         missed = sorted({label for value in attacks[-3:] for label, disguised in variants(value).items() if not stops(disguised)})
         wrong = sum(self.breaks(rule, event["request"], inspect(event["request"])) is not None for event in honest)
-        steps = [
+        return [
             {"name": "The captured attack is refused", "ok": bool(attacks) and caught == len(attacks), "detail": f"{caught} of {len(attacks)} recorded values"},
             {"name": "Disguised variants are refused", "ok": bool(attacks) and not missed, "detail": "not yet: " + ", ".join(missed) if missed else "case, comments, encoding, padding"},
             {"name": "Recent honest requests still pass", "ok": not wrong, "detail": f"{len(honest) - wrong} of {len(honest)}"},
         ]
-        return self._result(rule, steps, max(len(honest), seen))
 
     @staticmethod
     def _nest(where, name, value):

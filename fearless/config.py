@@ -93,6 +93,7 @@ QDRANT_URL = os.environ.get("QDRANT_URL", "").strip()
 
 # Risk scores run from 0 to 100.
 REVIEW_AT = 15  # below this the request is clean and no model is called
+TRIAGE_AT = _int("TRIAGE_AT", 30 if PROTECT_URL else REVIEW_AT)  # the Sentinel looks from here on; on a real site not at every apostrophe
 INVESTIGATE_AT = 60  # open an incident and wake the Investigator
 TRAP_AT = 85  # certain enough to divert the request before it reaches the app
 QUARANTINE_SECONDS = _int("QUARANTINE_SECONDS", 1800)

@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import shutil
+import sys
 import time
 
 import uvicorn
@@ -37,6 +38,8 @@ class System:
         self.accounts = Accounts(self.store)
         if config.CONSOLE_HOST not in ("127.0.0.1", "::1", "localhost") and not self.accounts.needed:
             raise SystemExit("The console would be open to the network. Create an account first: python run.py add-user NAME")
+        if config.GATEWAY_HOST not in ("127.0.0.1", "::1", "localhost") and not config.PROTECT_URL:
+            raise SystemExit("The demo shop is vulnerable on purpose, so it stays on this computer. Set PROTECT_URL to protect a real site.")
         self.live_db, original = config.DATA / "live.db", ""
         if config.PROTECT_URL:
             self.live = RemoteSite(config.PROTECT_URL)
@@ -142,6 +145,7 @@ class System:
 
 
 async def serve():
+    sys.setswitchinterval(0.0005)  # a long check in a thread gives way to other visitors ten times sooner than usual
     from .console import build
 
     system = await System().start()

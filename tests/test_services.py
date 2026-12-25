@@ -1,8 +1,10 @@
 """The optional services, for real. Start them with: docker compose up -d
 
 Uses database 9 in Redis and a throwaway collection in Qdrant, so a running demo is not touched.
+If they run on other ports, set TEST_REDIS and TEST_QDRANT.
 """
 import asyncio
+import os
 
 import httpx
 import pytest
@@ -10,7 +12,7 @@ import pytest
 from fearless import bus, memory
 from fearless.detect import inspect
 
-REDIS, QDRANT = "redis://127.0.0.1:6379/9", "http://127.0.0.1:6333"
+REDIS, QDRANT = os.environ.get("TEST_REDIS", "redis://127.0.0.1:6379/9"), os.environ.get("TEST_QDRANT", "http://127.0.0.1:6333")
 
 
 async def fresh_bus():
@@ -94,6 +96,8 @@ def test_qdrant_server_remembers(monkeypatch):
         variant = "' UNION SELECT id, email, phone, password_hash FROM users WHERE role='admin'--"
         signal = inspect({"method": "GET", "path": "/", "query": {"q": variant}, "headers": {}})[0]
         assert again.recognise(signal)["match"] == "similar"
+        again.forget("INC-1")
+        assert again.recognise(signal) is None and len(memory.ImmuneMemory(QDRANT)) == 0
         again.close()
     finally:
         store.client.delete_collection("test-attacks")

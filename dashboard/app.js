@@ -259,7 +259,7 @@ function renderDetail() {
     actions.push(act("Mark as false alarm", "dismiss", { title: "The same wording passes from now on, and its visitors are let back in" }));
     if (item.injection) actions.push(act("Allow this field for signed-in visitors", "excuse-field", { title: "For editors who write about code. Strangers are still checked." }));
   }
-  if (["watching", "needs_attention", "patch_ready"].includes(item.status) && latest?.mode === "protect") actions.push(act("Lock its visitors out", "block"));
+  if (["watching", "needs_attention", "patch_ready"].includes(item.status) && latest?.mode === "protect" && (remote() || !item.certain)) actions.push(act("Lock its visitors out", "block"));
   body.push(el("div", { class: "actions" }, ...actions, file("report.md", "Report")));
 
   if (verdict) {

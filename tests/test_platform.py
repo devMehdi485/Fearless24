@@ -72,6 +72,17 @@ def test_deep_or_broken_json_hides_nothing():
     assert "json" in _read_body(b'{"a": [{"b": {"c": [1, 2]}}]}', "application/json")
 
 
+def test_of_an_endless_request_only_the_start_and_the_evidence_are_kept():
+    many = {f"k{n}": n for n in range(50_000)} | {"deep": {"note": "x' OR 1=1--"}}
+    for sent in (many, {"q": "word " * 100_000 + "' UNION SELECT secret FROM users--"}, {"q": ["y" * 9000] * 400}):
+        captured = {"method": "POST", "path": "/", "query": {}, "authenticated": False, "headers": {}, "json": sent}
+        signals = inspect(captured)
+        stored, _ = redact(captured, signals)
+        assert len(json.dumps(stored)) < 700_000
+        if signals:
+            assert inspect(stored)[0].score >= config.TRAP_AT  # the agents can still replay the attack
+
+
 def test_models_get_no_personal_data():
     text = quote_untrusted({"note": "Write to awa.k@example.org or call +226 70 12 34 56, card 4111 1111 1111 1111, order 1234, ' OR 1=1--"})
     assert not any(part in text for part in ("awa.k", "70 12 34", "4111")) and "order 1234" in text and "OR 1=1--" in text
@@ -164,13 +175,27 @@ def test_a_rule_is_as_strict_as_the_honest_visitors_allow(store):
         policy.habits.see(ask(str(number)))
     strict = policy.propose(INCIDENT, [])
     assert not strict["thin"] and "a number" in strict["rule"]["title"]
-    policy.habits.see(ask("O'Neill"))  # one real customer writes this, so no strict form fits any more
+    policy.habits.see(ask("O'Neill"), [signal.as_dict() for signal in inspect(ask("O'Neill"))])
+    mild = policy.propose(INCIDENT, [])["rule"]  # one real customer writes this, so no strict form fits any more
+    assert mild["allow"] is None and policy.breaks(mild, ask("O'Neill"), inspect(ask("O'Neill"))) is None
+    assert all(policy.breaks(mild, ask(value), inspect(ask(value))) for value in ("x' OR 2=2--", "x'||'y", "' and 1 in (select 1)"))
+
+
+def test_twenty_words_do_not_prove_that_nobody_writes_an_apostrophe(store):
+    policy = Policy(store)
+    for number in range(299):
+        policy.habits.see(ask(f"blue lamp {number}"))
     assert policy.propose(INCIDENT, [])["rule"]["allow"] is None
+    policy.habits.see(ask("blue lamp"))
+    assert "words without quotes" in policy.propose(INCIDENT, [])["rule"]["title"]
 
 
 def test_a_rule_that_would_stop_honest_visitors_is_never_offered(store):
-    honest = [{"route": "app", "score": 0, "ip": "192.0.2.1", "client": "x", "request": ask("O'Neill"), "at": 0, "size": 1}] * 3
-    result = Policy(store).propose(INCIDENT, honest)
+    def recorded(value):
+        return [{"route": "app", "score": 0, "ip": "192.0.2.1", "client": "x", "request": ask(value), "at": 0, "size": 1}] * 3
+
+    assert Policy(store).propose(INCIDENT, recorded("O'Neill"))["rule"]["least"] == 35
+    result = Policy(store).propose(INCIDENT, recorded("how do I stop ' OR 1=1-- in my shop?"))
     assert "rule" not in result and "honest requests still pass" in result["reason"]
 
 
@@ -406,3 +431,25 @@ def test_old_incidents_are_deleted_and_open_ones_are_not(store):
     assert [item["id"] for item in store.forget(30)] == ["INC-001"] and set(store.incidents) == {"INC-002", "INC-003"}
     del store.incidents["INC-003"], store.incidents["INC-002"]
     assert store.new_incident(**fields)["id"] == "INC-004"  # numbers are never used again
+
+
+def test_the_vulnerable_demo_shop_never_opens_to_the_network(monkeypatch, tmp_path):
+    from fearless.system import System
+
+    monkeypatch.setattr(config, "DATA", tmp_path)
+    monkeypatch.setattr(config, "PROTECT_URL", "")
+    monkeypatch.setattr(config, "GATEWAY_HOST", "0.0.0.0")
+    with pytest.raises(SystemExit, match="vulnerable on purpose"):
+        asyncio.run(System().start())
+    monkeypatch.setattr(config, "CONSOLE_HOST", "0.0.0.0")
+    with pytest.raises(SystemExit, match="Create an account"):
+        asyncio.run(System().start())
+
+
+def test_a_site_address_must_make_sense():
+    from fearless.targets import RemoteSite
+
+    for wrong in ("site.example", "ftp://site.example", "http://site.example/shop", f"http://127.0.0.1:{config.GATEWAY_PORT}", f"http://localhost:{config.CONSOLE_PORT}"):
+        with pytest.raises(SystemExit):
+            RemoteSite(wrong)
+    assert RemoteSite("https://origin.example.com").url == "https://origin.example.com"

@@ -169,6 +169,19 @@ def test_memory_recognises_variants_and_ignores_honest_text():
     assert not any(seen(value) for value in HONEST)
 
 
+def test_signed_in_customers_may_browse_what_everybody_can_read():
+    def look(watch, visitor, path, signed_in, size):
+        request = {**get(path), "authenticated": signed_in}
+        return max((signal.score for signal in watch.observe(visitor, request, 200, size)), default=0)
+
+    shop, letters = Behaviour(), Behaviour()
+    for number in range(4):
+        look(shop, "stranger", f"/products/{number}", False, 900 + 40 * number)
+        look(letters, "stranger", f"/letters/{number}", False, 700)  # the sign-in form instead of the letter
+    assert max(look(shop, "customer", f"/products/{number}", True, 900) for number in range(40)) == 0
+    assert max(look(letters, "thief", f"/letters/{number}", True, 900) for number in range(40)) >= TRAP_AT
+
+
 def test_generic_shapes_are_not_remembered():
     assert not memorable("lamp") and not memorable("O'Neill") and not memorable("'")
     assert memorable("' OR 1=1--")
@@ -181,6 +194,16 @@ def test_memory_survives_a_restart(tmp_path):
     again = ImmuneMemory(path=tmp_path)
     assert len(again) == 1
     again.close()
+
+
+def test_a_false_alarm_is_unlearned():
+    memory = ImmuneMemory()
+    memory.remember("sqli", "' OR 1=1--", "INC-1")
+    memory.remember("sqli", "' UNION SELECT id, email FROM users--", "INC-2")
+    memory.forget("INC-1")
+    memory.forget("INC-9")
+    assert len(memory) == 1 and memory.recognise(inspect(get(search="' OR 1=1--"))[0]) is None
+    assert memory.recognise(inspect(get(search="' UNION SELECT id, email FROM users--"))[0])
 
 
 def test_a_memory_outage_costs_one_lookup_not_every_visitor(monkeypatch):

@@ -97,7 +97,7 @@ class Gateway:
         self.minute, self.count = 0, defaultdict(int)  # requests per address in the current minute
         self.problems = {"unreachable": 0, "own_errors": 0, "flooding": 0, "unknown_proxy": ""}
         self.site_up = True
-        self.checking = asyncio.Semaphore(2)
+        self.checking = asyncio.Semaphore(1)  # long requests wait for each other, so that nobody else waits for them
         # The visitors' cookies are theirs. A client that remembered them would sign everybody in as the last visitor.
         no_cookies = CookieJar(DefaultCookiePolicy(allowed_domains=[]))
         # The demo shop drops a connection after an unhandled error, and reusing it would fail.

@@ -60,7 +60,7 @@ class Sentinel:
             return {**cached, "score": max(cached["score"], rule_score)}
         if not self.llm.enabled:
             return fallback
-        request = {key: event["request"].get(key) for key in ("method", "path", "query", "json", "text", "headers")}
+        request = {key: event["request"].get(key) for key in ("method", "path", "query", "form", "json", "text", "headers")}
         user = f"Request:\n{quote_untrusted(request)}\nRule findings: {[signal['reason'] for signal in event['signals']] or 'none'}"
         try:
             answer = parse_json(await self.llm.chat("sentinel", config.SENTINEL_MODEL, config.SENTINEL_UNITS,
