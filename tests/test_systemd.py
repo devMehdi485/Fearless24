@@ -116,6 +116,7 @@ print(len(answers), round(max(took for _, took in answers), 1), sum(status != '2
 
 def serve_the_site():
     docker("exec", "-d", "-w", "/tmp", NAME, "python3", "-m", "http.server", "3000", "--bind", "127.0.0.1")
+    wait(lambda: inside("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/", check=False) == "200", "the site itself")
 
 
 def ask(site, path="/"):
@@ -129,7 +130,9 @@ ATTACK = "/?q=zzz%27%20UNION%20SELECT%20name,%20password%20FROM%20users--"
 def site(machine):
     serve_the_site()
     inside(COOKIES + "/api/session -d '{\"name\": \"ada\", \"password\": \"only for this trial 24\"}'")
-    return json.loads(inside(COOKIES + "/api/sites -d '{\"name\": \"shop\", \"url\": \"http://127.0.0.1:3000\", \"domain\": \"shop.example.com\", \"mode\": \"protect\"}'"))
+    added = json.loads(inside(COOKIES + "/api/sites -d '{\"name\": \"shop\", \"url\": \"http://127.0.0.1:3000\", \"domain\": \"shop.example.com\", \"mode\": \"protect\"}'"))
+    assert "port" in added, added
+    return added
 
 
 def kill_the_gate(site):
