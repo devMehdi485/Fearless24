@@ -79,8 +79,10 @@ async def prepare():
 class Judges:
     """Containers that have loaded everything and wait for a job, so that a verdict takes half a second.
 
-    A judge that saw nothing harmful takes the next job. After an attack that worked, or a patch, it is thrown away:
-    whatever ran inside could have changed it."""
+    A judge takes the next job as long as nothing foreign ran inside. Once a visitor's text got to a shell, or a patch was
+    tried, it is thrown away: whatever ran there could have changed it."""
+
+    SPARE = 2  # judges beyond the reserve that stay after a rush
 
     def __init__(self):
         self.idle, self.starting, self.wanted, self.asking, self.error = [], set(), 0, 0, ""
@@ -135,7 +137,7 @@ class Judges:
             self.keep()
 
     async def give_back(self, process):
-        if len(self.idle) >= self.wanted:
+        if not self.wanted or len(self.idle) >= self.wanted + self.SPARE:
             dismiss(process)
             return
         async with self.news:
@@ -196,7 +198,7 @@ async def _judge(job, seconds, slot):
             process.stdin.write(json.dumps(job).encode() + b"\n")
             await process.stdin.drain()
             answer = (await asyncio.wait_for(process.stdout.readline(), seconds)).decode(errors="replace")
-            clean = bool(job["prove"]) and '"inert": true' in answer
+            clean = job["patched"] is None and '"clean": true' in answer
             if answer:
                 return answer
             await process.wait()

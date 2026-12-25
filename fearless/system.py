@@ -137,6 +137,9 @@ class System:
             try:
                 await sandbox.prepare()
                 sandbox.judges().keep(config.WARM_SANDBOXES)
+                if not self.prover.sharp:
+                    self.sandbox_state = {"ready": False, "detail": "Trying out what the fields of the site can do"}
+                    await self.prover.learn(self.store)
                 self.sandbox_state = {"ready": True, "detail": "Docker, no network, read-only"}
             except sandbox.SandboxUnavailable as error:
                 self.sandbox_state = {"ready": False, "detail": str(error)}
@@ -155,6 +158,7 @@ class System:
         self.gateway.strikes.clear()
         self.prover.forget()
         self.gateway.behaviour.clear()
+        self.gateway.leaks.clear()
         self.policy.rules.clear()
         self.policy.habits = Habits()
         self.honeypot.reset()

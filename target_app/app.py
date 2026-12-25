@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 
@@ -30,7 +31,7 @@ from pydantic import BaseModel
 
 DB_PATH = os.environ.get("NOVASHOP_DB", "novashop.db")
 FILES = os.environ.get("NOVASHOP_FILES", "/srv/shop")  # as the tools see it
-TOOLS = json.loads(os.environ.get("NOVASHOP_TOOLS", "null"))  # the command that leads into the container
+TOOLS = json.loads(os.environ.get("NOVASHOP_TOOLS", "null"))  # the way into the container: a command, or ["door", port, key]
 
 app = FastAPI(title="NovaShop", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -77,6 +78,14 @@ def run_tool(*arguments):
     if TOOLS is None:
         raise HTTPException(503, "This service is closed at the moment")
     try:
+        if TOOLS[0] == "door":
+            with socket.create_connection(("127.0.0.1", int(TOOLS[1])), 12) as door, door.makefile("rwb") as line:
+                line.write(json.dumps([TOOLS[2], *arguments]).encode() + b"\n")
+                line.flush()
+                code, text = json.loads(line.read())
+            if code is None:
+                raise OSError("the command did not end")
+            return code, text
         done = subprocess.run([*TOOLS, *arguments], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         raise HTTPException(503, "This service is closed at the moment")

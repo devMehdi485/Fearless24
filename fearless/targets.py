@@ -1,5 +1,6 @@
 """Runs the protected app and swaps in patched versions without downtime."""
 import asyncio
+import itertools
 import json
 import os
 import secrets
@@ -30,19 +31,71 @@ class Toolbox:
     """The locked container that holds the files and the shell of a shop. The shop's weak spots are real, so what they
     reach must not be this computer. It has no network and no rights, and ends together with Fearless24."""
 
-    KEEPER = ("import json,os,select,sys\n"
-              "for name,text in json.loads(sys.stdin.buffer.readline()).items():\n"
-              "    path=os.path.join('/srv/shop',name); os.makedirs(os.path.dirname(path),exist_ok=True); open(path,'w').write(text)\n"
-              "while select.select([0],[],[],120)[0] and os.read(0,100): pass\n")  # ends when it hears nothing for two minutes
+    # Runs one command per line, side by side. Ends when it hears nothing for two minutes.
+    KEEPER = """import json, os, select, subprocess, sys, threading
+quiet = threading.Lock()
+def work(number, arguments):
+    try:
+        done = subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        code, text = done.returncode, done.stdout[:20000].decode("utf-8", "replace")
+    except Exception:
+        code, text = None, ""
+    with quiet:
+        print(json.dumps([number, code, text]), flush=True)
+heard, first = b"", True
+while select.select([0], [], [], 120)[0] and (piece := os.read(0, 65536)):
+    *lines, heard = (heard + piece).split(b"\\n")
+    for line in filter(bytes.strip, lines):
+        if first:
+            for name, text in json.loads(line).items():
+                path = os.path.join("/srv/shop", name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "w").write(text)
+            first = False
+        else:
+            threading.Thread(target=work, args=json.loads(line), daemon=True).start()
+"""
     BEAT = 30
 
     def __init__(self, label, files):
         self.name, self.files = f"fearless24-{label}-{secrets.token_hex(4)}", files
-        self.process = self.beat = None
+        self.process = self.beat = self.answers = self.door = None
+        self.key, self.port, self.numbers, self.waiting = secrets.token_hex(16), 0, itertools.count(1), {}
 
     @property
     def settings(self):
-        return {"NOVASHOP_FILES": "/srv/shop", "NOVASHOP_TOOLS": json.dumps(["docker", "exec", self.name])}
+        return {"NOVASHOP_FILES": "/srv/shop", "NOVASHOP_TOOLS": json.dumps(["door", str(self.port), self.key])}
+
+    async def open(self):
+        """The door the shop knocks at, on this computer only. It can be used before the container is there."""
+        self.door = await asyncio.start_server(self._serve, HOST, 0, limit=2**20)
+        self.port = self.door.sockets[0].getsockname()[1]
+
+    async def _serve(self, reader, writer):
+        number = next(self.numbers)
+        try:
+            key, *arguments = json.loads(await asyncio.wait_for(reader.readline(), 5))
+            if not secrets.compare_digest(str(key), self.key) or not self.process or self.process.returncode is not None:
+                return
+            answer = self.waiting[number] = asyncio.get_running_loop().create_future()
+            self.process.stdin.write(json.dumps([number, arguments]).encode() + b"\n")
+            writer.write(json.dumps(await asyncio.wait_for(answer, 12)).encode())
+            await writer.drain()
+        except (ValueError, TypeError, OSError, asyncio.TimeoutError):
+            pass  # the shop hears nothing and says that the service is closed
+        finally:
+            self.waiting.pop(number, None)
+            writer.close()
+
+    async def _listen(self, process):
+        while line := await process.stdout.readline():
+            number, code, text = json.loads(line)
+            waiting = self.waiting.get(number)
+            if waiting and not waiting.done():
+                waiting.set_result([code, text])
+        if process is self.process and self.door:  # somebody ended it from inside. The shop gets a new one
+            await asyncio.sleep(1)
+            await self.start()
 
     async def start(self):
         """Without Docker the shop's file and delivery pages stay closed. Everything else works."""
@@ -50,9 +103,13 @@ class Toolbox:
 
         try:
             tag = await sandbox.prepare()
+            if self.beat:
+                self.beat.cancel()
+                self.name = self.name.rpartition("-")[0] + "-" + secrets.token_hex(4)
             self.process = await asyncio.create_subprocess_exec(
                 "docker", "run", "--name", self.name, *sandbox.LIMITS, "--tmpfs", "/srv/shop:size=4m,mode=1777", tag, "python", "-c", self.KEEPER,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=2**20)
+            self.answers = asyncio.create_task(self._listen(self.process))
             self.process.stdin.write(json.dumps(self.files).encode() + b"\n")
             await self.process.stdin.drain()
             self.beat = asyncio.create_task(self._beat(self.process.stdin))
@@ -69,9 +126,13 @@ class Toolbox:
                 return
 
     async def stop(self):
+        if self.door:
+            self.door.close()
+            self.door = None
         if self.process:
-            if self.beat:
-                self.beat.cancel()
+            for task in (self.beat, self.answers):
+                if task:
+                    task.cancel()
             self.process.stdin.close()
             try:
                 await asyncio.wait_for(self.process.wait(), 10)
@@ -187,7 +248,10 @@ class LiveApp:
         return done
 
     async def start(self):
-        self.box = asyncio.create_task(self.toolbox.start()) if self.toolbox else None
+        if self.toolbox:
+            await self.toolbox.open()
+            self.settings.update(self.toolbox.settings)  # the running version and every later one share these
+            self.box = asyncio.create_task(self.toolbox.start())
         await self.current.start()
 
     async def deploy(self, source):

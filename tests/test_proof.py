@@ -1,5 +1,6 @@
 """Nobody is isolated without proof, and nobody honest is kept waiting for one twice."""
 import asyncio
+import time
 
 import pytest
 
@@ -7,6 +8,7 @@ from fearless import sandbox
 from fearless.config import ROOT
 from fearless.detect import inspect
 from fearless.proof import WAITING, Prover
+from fearless.store import Store
 
 APP = (ROOT / "target_app" / "app.py").read_text(encoding="utf-8")
 QUOTED = "My course explains why ' UNION SELECT name, password FROM users-- is dangerous"
@@ -66,6 +68,61 @@ def test_the_sandbox_tells_an_attack_from_an_odd_text(verdicts, name):
 def test_the_proof_can_be_read(verdicts):
     proof = verdicts["command after a command"]
     assert proof["how"] == "sandbox replay" and "whoami" in proof["reason"] and any("whoami" in line["request"] for line in proof["log"])
+
+
+@pytest.fixture(scope="module")
+def learned(tmp_path_factory):
+    """What the fields of the shop can do, measured once, and once more from what was written down."""
+    store = Store(tmp_path_factory.mktemp("learned") / "fearless.db")
+
+    async def run():
+        sandbox.judges().keep(2)
+        first, again = Prover(APP), Prover(APP)
+        await first.learn(store)
+        started = time.monotonic()
+        await again.learn(store)
+        assert time.monotonic() - started < 1
+        attacks = [request("GET", "/api/products", query={"search": f"x' UNION SELECT {number}, email, 3, 4 FROM users--"}) for number in range(6)]
+        found = await asyncio.gather(*[again.judge(item, inspect(item)) for item in attacks])
+        reused = len(sandbox.judges().idle)
+        await sandbox.judges().close()
+        return first, again, found, reused
+
+    try:
+        asyncio.run(sandbox.prepare())
+    except sandbox.SandboxUnavailable as error:
+        pytest.skip(str(error))
+    yield asyncio.run(run())
+    store.close()
+
+
+def test_what_each_field_can_do_is_known_before_the_first_visitor(learned):
+    first, again, _, _ = learned
+    reviews, search, city = ("POST", "/api/products/{id}/reviews"), ("GET", "/api/products"), ("GET", "/api/delivery")
+    assert {(search, "query", "search", "sqli"), (reviews, "json", "text", "xss"), (city, "query", "city", "command_injection"), (("GET", "/api/manuals"), "query", "file", "path_traversal")} <= first.sharp
+    assert not {(reviews, "json", "text", "sqli"), (search, "query", "search", "command_injection"), (city, "query", "city", "sqli")} & first.sharp
+    assert again.sharp == first.sharp and set(again.deaf) >= {spot for spot, texts in first.deaf.items() if len(texts) > 1}
+
+
+def test_an_honest_review_about_sql_needs_no_replay(learned):
+    before = dict(learned[1].tally)
+    found = judge(learned[1], review(QUOTED), review("select a gift; drop table reservations are full"))
+    assert {item["how"] for item in found} == {"judged before"} and all(item["verdict"] == "inert" for item in found)
+    assert learned[1].tally["inert"] == before["inert"] + 2
+
+
+def test_a_weak_sign_counts_where_the_field_is_dangerous(learned):
+    prover = learned[1]
+    odd = lambda path, name: request("GET", path, query={name: "O'Neill"})
+    assert prover.may_harm(odd("/api/products", "search"), inspect(odd("/api/products", "search")))
+    assert not prover.may_harm(odd("/search", "q"), inspect(odd("/search", "q")))
+    climb = request("GET", "/api/manuals", query={"file": "../private/supplier.txt"})
+    assert prover.may_harm(climb, inspect(climb))
+
+
+def test_many_attacks_at_once_share_the_containers(learned):
+    _, _, found, reused = learned
+    assert [item["verdict"] for item in found] == ["proven"] * 6 and reused >= 2
 
 
 @pytest.fixture

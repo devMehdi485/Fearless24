@@ -283,6 +283,11 @@ class AppUnderTest:
                 self.shell_text += line
         return programs, files
 
+    def untouched(self):
+        """Whether nothing of what was sent ever got to a shell. Everything else an app does here stays in its own folder."""
+        self.commands()
+        return not self.shell_text
+
     def note(self, request, reply, outcome=""):
         if len(self.log) < 60:
             parts = {part: {name: "..." if "pass" in name.lower() else value for name, value in request[part].items()} if isinstance(request[part], dict) else request[part]
@@ -567,16 +572,17 @@ def prove(source, case, seed_module, workdir):
         log = app.log
         # Where the visitor's text arrived as it was. What never gets there cannot do harm there, whatever it says.
         text = [value for value, _ in values]
+        clean = app.untouched()
         reach = {"sqli": any(value in statement for value in text for statement in after["statements"]), "command_injection": any(value in app.shell_text for value in text),
                  "path_traversal": any(value in path for value in text for path in after["files"]), "xss": any(value in after["pages"] for value in text)}
     reason = "; ".join(damage) or ("it broke the app, which proves no intent" if broken else "the app treated it as ordinary text")
-    return {"passed": False, "reproduced": bool(damage), "proven": bool(damage), "inert": not damage and not broken, "reason": reason, "steps": [], "log": log, "reach": reach}
+    return {"passed": False, "reproduced": bool(damage), "proven": bool(damage), "inert": not damage and not broken, "reason": reason, "steps": [], "log": log, "reach": reach, "clean": clean}
 
 
 def run_attack(source, case, seed_module, workdir):
     with AppUnderTest(source, seed_module, workdir) as app:
         captured, variants = attack(app, case, private_values(app))
-        return captured, variants, app.log
+        return captured, variants, app.log, app.untouched()
 
 
 def payload_did_it(source, case, captured, seed_module, workdir):
@@ -625,9 +631,9 @@ def _judge(job, workdir):
     if job.get("prove"):
         return prove(job["original"], case, *args)
     if job.get("patched") is None:  # only asked whether the attack works at all
-        captured, variants, log = run_attack(job["original"], case, *args)
+        captured, variants, log, clean = run_attack(job["original"], case, *args)
         if case.get("only_captured"):
-            return {"passed": False, "reproduced": bool(captured), "reason": captured or "nothing that belongs to others was returned", "steps": [], "log": log}
+            return {"passed": False, "reproduced": bool(captured), "reason": captured or "nothing that belongs to others was returned", "steps": [], "log": log, "clean": clean}
         damage = captured or next(filter(None, variants), None)
         return {"passed": False, "reproduced": bool(damage), "reason": damage or "the attack had no effect", "steps": [], "log": log,
                 "proven": payload_did_it(job["original"], case, captured, *args)}
@@ -638,10 +644,10 @@ def _judge(job, workdir):
         checks_after = pool.submit(run_checks, job["patched"], normal_behaviour.CHECKS, *args)
         older = [pool.submit(run_attack, job["patched"], old, *args) for old in regressions]
 
-        captured_before, variants_before, log_before = before.result()
+        captured_before, variants_before, log_before, _ = before.result()
         broken_before = checks_before.result()
         try:
-            captured_after, variants_after, log_after = after.result()
+            captured_after, variants_after, log_after, _ = after.result()
             broken_after = checks_after.result()
             reopened = [old["attack_type"] for old, run in zip(regressions, older) if any([run.result()[0], *run.result()[1]])]
         except RuntimeError as error:
@@ -684,5 +690,5 @@ if __name__ == "__main__":
         except Exception as error:
             verdict = {"passed": False, "reason": f"{type(error).__name__}: {error}", "steps": []}
         print(json.dumps({"nonce": job.get("nonce"), **verdict}), flush=True)
-        if not verdict.get("inert"):  # something may have happened in here that the next verdict must not depend on
+        if not verdict.get("clean"):  # something may have happened in here that the next verdict must not depend on
             break

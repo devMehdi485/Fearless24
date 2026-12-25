@@ -69,7 +69,8 @@ REQUESTS_PER_MINUTE = _int("REQUESTS_PER_MINUTE", 3000)  # for one address, 0 me
 SITE_TIMEOUT = _int("SITE_TIMEOUT", 60)  # seconds to wait for the protected site
 # What one visitor may do in a minute before it looks odd. The demo shop is small, a real site is not.
 ODD = {"records": _int("ODD_RECORDS", 20 if PROTECT_URL else 5), "kilobytes": _int("ODD_KILOBYTES", 2000 if PROTECT_URL else 16),
-       "accounts": _int("ODD_ACCOUNTS", 20 if PROTECT_URL else 12)}
+       "accounts": _int("ODD_ACCOUNTS", 20 if PROTECT_URL else 12), "people": _int("ODD_PEOPLE", 200 if PROTECT_URL else 10),
+       "foreign": _int("ODD_FOREIGN", 3 if PROTECT_URL else 1)}
 
 # The agents' models come from A2Agent, OpenRouter or Featherless AI, all OpenAI-compatible. The first of
 # them that has a key is used. Without a key the agents use rules and codemods only.

@@ -177,6 +177,18 @@ def test_an_attack_in_a_message_ends_the_connection_before_the_site_hears_it(pla
     assert any(row["method"] == "WS" and row["route"] == "decoy" for row in state["traffic"])
 
 
+def test_whoever_sits_at_a_browser_that_another_website_uses_is_not_locked_out(place):
+    """A page elsewhere can open a connection in the name of whoever is looking at it. The attack stops, its victim does not pay."""
+    for _ in range(4):
+        victim = Browser(18098, "192.0.2.75", Origin="https://evil.example", Sec_Fetch_Site="cross-site", Sec_Fetch_Mode="websocket", Sec_Fetch_Dest="websocket")
+        victim.send("zzz' UNION SELECT name, password FROM users--")
+        assert victim.ended_with() == 1008
+    refused = "The website evil.example made the browser at 192.0.2.75 send this"
+    state = place.until(lambda s: any(refused in entry["note"] for item in s["incidents"] for entry in item["timeline"]) or any(row["ip"] == "192.0.2.75" and row["route"] == "decoy" for row in s["traffic"]), 10, "the event")
+    assert "192.0.2.75" not in state["status"]["quarantined"]
+    assert Browser(18098, "192.0.2.75").ask("Hello again") == "Hello again"
+
+
 def test_an_attack_in_the_first_request_is_refused(place):
     before = len(place.chat.heads)
     assert Browser(18098, "203.0.113.90", "/chat?room=7'%20UNION%20SELECT%20name,%20password%20FROM%20users--").status == 403 and len(place.chat.heads) == before

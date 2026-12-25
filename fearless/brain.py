@@ -152,11 +152,14 @@ class Brain:
     def _consequence(self, event):
         if event.get("would_stop"):
             return f"Observe mode: {event['ip']} still reaches the real site. In protect mode this request would have been stopped."
-        if not self.remote:
-            proof = event.get("proof")
-            return (f"Proven before the visitor was moved ({proof['how']}{', %.1f s' % proof['seconds'] if proof['seconds'] else ''}): {proof['reason']}. " if proof else "") + (
-                f"{event['ip']} now sees the decoy instead of the real site")
-        return f"{event['ip']} is locked out for {config.QUARANTINE_SECONDS // 60} minutes" if event["diverted"] else "Stopped before it reached the site"
+        proof = event.get("proof")
+        proven = f"Proven first ({proof['how']}{', %.1f s' % proof['seconds'] if proof['seconds'] else ''}): {proof['reason']}. " if proof else ""
+        if event["diverted"]:
+            return proven + (f"{event['ip']} is locked out for {config.QUARANTINE_SECONDS // 60} minutes" if self.remote else f"{event['ip']} now sees the decoy instead of the real site")
+        if event.get("origin") == "elsewhere":
+            source = f"The website {event['website']}" if event.get("website") else "Another page"
+            return proven + f"Refused. {source} made the browser at {event['ip']} send this, so whoever sits there is not locked out"
+        return proven + ("Refused. The visitor may have followed somebody else's link, so they are not locked out for it" if event.get("origin") == "link" else "Stopped before it reached the site")
 
     def _attach(self, incident, event, actor):
         incident["count"] += 1
@@ -236,7 +239,16 @@ class Brain:
         incident["verdict"] = verdict
         self.store.save(incident, f"Verdict: {verdict['verdict']}, {verdict['confidence']}% confident", f"Investigator ({verdict['engine']})")
         if incident["status"] == "investigating":
-            if verdict["verdict"] == "benign" and verdict["confidence"] >= DISMISS_AT:
+            # A model can be talked into anything. It may close what it raised itself. What the checks found is only closed
+            # when the sandbox agrees, and what cannot be replayed stays open for a person.
+            harmless = incident.get("model_only")
+            if not harmless and verdict["verdict"] != "malicious":
+                proven = await self._proven(incident)
+                harmless = proven is False
+                if proven:
+                    verdict["verdict"] = "malicious"
+                    self.store.save(incident, "Replaying the request in the sandbox did real damage, whatever the analyst says", "Sandbox")
+            if verdict["verdict"] == "benign" and verdict["confidence"] >= DISMISS_AT and harmless:
                 incident["status"] = "dismissed"
                 self.cleared.add(incident["shape"])
                 self.store.save(incident, "Closed as a false alarm. Requests of this shape will not raise it again.", "Investigator")
@@ -279,23 +291,25 @@ class Brain:
             self._learn(incident, incident["signals"][0])
 
     async def _proven(self, incident):
-        """A model can be wrong or be fooled, so its word alone never moves a visitor. Real damage in the sandbox does.
+        """True: it did real damage in the sandbox. False: it did nothing there. None: nobody could try.
+
+        A model can be wrong or be fooled, so its word alone never moves a visitor. Real damage in the sandbox does.
 
         Only attacks carried by the request itself can be proven this way. Reading an order is harmless or not
         depending on who asks, which a replay cannot tell.
         """
         if (incident.get("proof") or {}).get("verdict") == "proven":
             return True
-        plan = self.plan(incident, self.live.source) if incident["attack_type"] in REPLAYABLE and self.live.source else None
+        plan = self.plan(incident, self.live.source) if incident["attack_type"] in REPLAYABLE and self.live and self.live.source else None
         if plan is None:
-            return False
+            return None
         try:
             result = await sandbox.reproduce(self.live.source, plan["case"])
             if result.get("proven"):
                 incident["proof"] = {"verdict": "proven", "reason": result["reason"], "how": "sandbox replay", "seconds": 0, "log": result.get("log", [])[:12]}
-            return bool(result.get("proven"))
+            return True if result.get("proven") else None if result.get("reproduced") is None or result["reproduced"] else False
         except sandbox.SandboxUnavailable:
-            return False
+            return None
 
     # --- surgery ---------------------------------------------------------------------------
     def plan(self, incident, code):

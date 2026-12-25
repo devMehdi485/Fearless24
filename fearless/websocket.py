@@ -17,7 +17,7 @@ import h11
 from starlette.requests import Request
 
 from . import config
-from .capture import browser_fingerprint, redact, session_token, short_hash, tracked_address, visitor_address
+from .capture import browser_fingerprint, redact, sent_from, session_token, short_hash, tracked_address, visitor_address
 from .gateway import Unchecked
 
 log = logging.getLogger("fearless.websocket")
@@ -158,6 +158,8 @@ class Live:
             return await self.visitor.refuse(429, "Too Many Requests")
         self.token = session_token(request)
         self.session = short_hash(self.token)
+        kind, self.website = sent_from(request)  # another website can open a connection in the name of whoever is looking at it
+        self.origin = "elsewhere" if kind == "elsewhere" and self.website else "self"
         started = time.perf_counter()
         try:
             self.opening, signals, match, certain = await gate._look(request, b"", self.token)
@@ -179,12 +181,12 @@ class Live:
         """Writes a request or a message into the same stream as everything else."""
         gate = self.gateway
         observing = gate.policy.observing
-        diverted = stop and certain and gate._isolate(self.ip, self.client, self.session, self.token, signals, captured, {"verdict": "unclear"})
+        diverted = stop and certain and gate._isolate(self.ip, self.client, self.session, self.token, signals, captured, {"verdict": "unclear"}, self.origin)
         stored, signals = redact(captured, signals)
         gate.bus.publish({
             "id": uuid.uuid4().hex[:12], "at": time.time(), "ip": self.ip, "client": self.client, "session": self.session, "request": stored, "status": status, "size": size,
             "route": "decoy" if stop else "app", "diverted": diverted, "would_stop": certain and observing, "score": signals[0].score if signals else 0, "signals": [signal.as_dict() for signal in signals[:6]],
-            "memory": match, "overhead_ms": round(overhead * 1000, 2), "failed_sign_in": False, "proof": None})
+            "memory": match, "overhead_ms": round(overhead * 1000, 2), "failed_sign_in": False, "proof": None, "origin": self.origin, "website": self.website})
 
     async def connect(self, request):
         gate, target = self.gateway, urlsplit(self.gateway.live.url)

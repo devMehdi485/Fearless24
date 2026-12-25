@@ -275,3 +275,12 @@ def test_a_memory_outage_costs_one_lookup_not_every_visitor(monkeypatch):
     unknown = inspect(get(search="' UNION SELECT 1--"))[0]
     assert [memory.recognise(unknown) for _ in range(5)] == [None] * 5 and len(calls) == 1
     assert memory.recognise(inspect(get(search="x' or 2=2 --"))[0])["match"] == "exact"
+
+
+@pytest.mark.parametrize("field, value, score", [
+    ("file", "../private/supplier.txt", 88), ("doc", "..\\config.php", 88), ("template", "%2e%2e%2fconf%2fdb.ini", 88), ("path", "./../secret/", 88),
+    ("dir", "../photos", 40), ("next", "../basket", 40), ("note", "../ the old catalogue", 0), ("note", "well...", 0), ("file", "holiday..final.jpg", 0), ("page", "2..5", 0), ("version", "1.0..2.0", 0),
+])
+def test_a_path_that_leaves_its_folder(field, value, score):
+    found = [signal.score for signal in inspect({"method": "GET", "path": "/show", "query": {field: value}, "headers": {}}) if signal.attack_type == "path_traversal"]
+    assert max(found, default=0) == score

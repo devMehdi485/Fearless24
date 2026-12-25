@@ -70,16 +70,28 @@ def test_somebody_who_never_finishes_a_request_is_shown_out(server):
     assert silent.recv(10) == b""
 
 
+def whole(connection):
+    """One complete answer. It may arrive in several pieces."""
+    said = b""
+    while b"\r\n\r\n" not in said:
+        said += connection.recv(1000) or pytest.fail(f"closed after {said!r}")
+    head, _, body = said.partition(b"\r\n\r\n")
+    size = next((int(line.split(b":")[1]) for line in head.lower().split(b"\r\n") if line.startswith(b"content-length:")), 0)
+    while len(body) < size:
+        body += connection.recv(1000) or pytest.fail("closed in the middle of an answer")
+    return head
+
+
 def test_a_slow_site_and_a_quiet_browser_are_no_reason(server):
     gate, connect = server
     waiting, idle = connect(), connect()
     waiting.sendall(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
     idle.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-    idle.recv(1000)
-    assert b"200 OK" in waiting.recv(1000)  # the site took longer than the visitor may take to ask
+    whole(idle)
+    assert b"200 OK" in whole(waiting)  # the site took longer than the visitor may take to ask
     time.sleep(0.5)
     idle.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-    assert b"200 OK" in idle.recv(1000)
+    assert b"200 OK" in whole(idle)
 
 
 def test_one_address_cannot_take_all_connections(server):
@@ -87,7 +99,7 @@ def test_one_address_cannot_take_all_connections(server):
     crowd = [connect() for _ in range(20)]
     for one in crowd:
         one.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-        one.recv(1000)
+        whole(one)
     extra = connect()
     extra.settimeout(3)
     try:
@@ -103,4 +115,4 @@ def test_one_address_cannot_take_all_connections(server):
     assert not gate.open and not gate.inside
     again = connect()
     again.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-    assert b"200 OK" in again.recv(1000)
+    assert b"200 OK" in whole(again)

@@ -69,6 +69,28 @@ def find_handler(source, method, path):
     return min(matches, key=lambda item: item.route.count("{"), default=None)
 
 
+def text_fields(source, entry):
+    """The fields of a page that take any text, as (where, name), and a harmless request with all of them."""
+    tree = ast.parse(source)
+    node = next(item for item in tree.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == entry.name)
+    bodies = {item.name: [line.target.id for line in item.body if isinstance(line, ast.AnnAssign) and isinstance(line.target, ast.Name) and ast.unparse(line.annotation).startswith("str")]
+              for item in tree.body if isinstance(item, ast.ClassDef)}
+    fields, defaults = [], dict(zip([argument.arg for argument in node.args.args][::-1], node.args.defaults[::-1]))
+    for argument in node.args.args:
+        kind, default = ast.unparse(argument.annotation) if argument.annotation else "", defaults.get(argument.arg)
+        if "{" + argument.arg in entry.route:
+            continue
+        if kind in bodies:
+            fields += [("json", name) for name in bodies[kind]]
+        elif kind.startswith("str") and default is not None and ast.unparse(default).startswith("Header("):
+            fields += [("header", argument.arg.replace("_", "-"))] if argument.arg != "authorization" else []
+        elif kind.startswith("str"):
+            fields.append(("query", argument.arg))
+    request = {"method": entry.method, "path": fill_route(entry.route, {}), "authenticated": True, "json": {name: "x" for where, name in fields if where == "json"} or None,
+               "query": {name: "x" for where, name in fields if where == "query"}, "sent": {}}
+    return fields, request
+
+
 def handler_named(source, name):
     return next((item for item in handlers(source) if item.name == name), None)
 
@@ -96,6 +118,8 @@ def check_policy(imports, helpers, function, original):
     old = ast.parse(original).body[0]
     if len(new) != 1 or not isinstance(new[0], type(old)):
         raise PatchRejected("the function section must hold exactly one function")
+    if ast.dump(new[0]) == ast.dump(old):
+        raise PatchRejected("the function is the same as before")
     old_name, old_decorators, old_args = _signature(old)
     new_name, new_decorators, new_args = _signature(new[0])
     if (new_name, new_decorators) != (old_name, old_decorators):

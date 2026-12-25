@@ -167,6 +167,7 @@ class Surgeon:
     """Writes a patch, has it judged in the sandbox, and learns from each refusal."""
 
     ATTEMPTS = 3
+    PATIENCE = 3  # fixes in a row that a rule had to save, after which the rule goes first
     SYSTEM = (
         "You are Surgeon, a security engineer who fixes one vulnerable Python function in a FastAPI app. " + UNTRUSTED_NOTICE +
         "\nRules:\n"
@@ -197,6 +198,7 @@ class Surgeon:
 
     def __init__(self, llm):
         self.llm = llm
+        self.let_down = 0
 
     @staticmethod
     def parse(text):
@@ -240,6 +242,8 @@ class Surgeon:
         progress(f"Exploit confirmed: {damage}")
 
         refusals, engines, number, model_down = [], ["model"] * self.ATTEMPTS * self.llm.enabled + ["codemod"], 0, False
+        if self.let_down >= self.PATIENCE:  # this model's patches keep failing, and every test of one leaves the hole open for longer
+            engines = engines[::-1]
         think = bool(config.SURGEON_THINKS)
         for kind in engines:
             if kind == "model" and model_down:  # the client has already retried
@@ -273,6 +277,7 @@ class Surgeon:
             except sandbox.SandboxUnavailable as error:
                 return {"status": "unverified", "reason": str(error)}
             if verdict["passed"]:
+                self.let_down = 0 if kind == "model" else self.let_down + bool(refusals)
                 return {"status": "ready", "engine": engine, "attempts": number, "damage": damage, "steps": verdict["steps"],
                         "handler": handler.name, "base_function": handler.source, "patched_source": patched,
                         "diff": source.unified_diff(code, patched), **proposal}

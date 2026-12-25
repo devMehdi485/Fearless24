@@ -7,10 +7,15 @@ container against a copy of the protected app. Three things can come out:
   inert    the app treated it as ordinary text. The request goes to the real site, whatever it looks like.
   unclear  nothing could be shown in time. This one request is answered by the decoy, and the visitor stays free.
 
+Which fields of the site can do harm at all is measured once, before the first visitor comes. So a customer who writes
+about SQL in a review never waits, however many attacks are being judged at that moment.
+
 What one visitor did over a minute is proven by what was measured, and by replaying what they read as a stranger.
 """
 import asyncio
+import hashlib
 import logging
+import re
 import time
 from collections import OrderedDict
 
@@ -20,10 +25,12 @@ from .detect import skeleton
 
 log = logging.getLogger("fearless.proof")
 REPLAYED = {"query", "json", "header"}  # parts of a request the sandbox can rebuild
-WAITING = 6  # requests that may wait for a verdict at the same time
+WAITING = 12  # requests that may wait for a verdict at the same time
 REMEMBERED = 5000
 DEAF_AFTER = 2  # different texts at one spot after which it counts as out of reach for a kind of attack
 MEASURED = {"brute_force", "credential_stuffing"}
+TOO_LATE = "no verdict in time"
+TRIALS = ("Zq1 '\"<i>..//;`$(", "kv2 <b>'--)&|../")  # texts whose way through the site is followed
 
 
 def verdict(name, reason, how, seconds=0.0, steps=()):
@@ -39,18 +46,51 @@ class Prover:
         self.known = OrderedDict()  # exact request part -> verdict
         self.weapons = OrderedDict()  # shape of a proven attack at one spot -> reason
         self.deaf = {}  # (spot, kind of attack) -> texts that never got to where this kind does harm
+        self.sharp = set()  # (spot, kind of attack) where a visitor's text does get there
         self.running = {}  # the same request twice at once costs one replay
         self.tally = {"proven": 0, "inert": 0, "unclear": 0}
 
     def forget(self):
         self.known.clear()
         self.weapons.clear()
-        self.deaf.clear()
         self.tally = dict.fromkeys(self.tally, 0)
 
     def _count(self, result):
         self.tally[result["verdict"]] += 1
         return {name: value for name, value in result.items() if name != "reach"}
+
+    async def learn(self, store=None):
+        """Follows two texts through every field of the site, and notes where they arrive as they are."""
+        version = hashlib.sha256((self.code + sandbox.image_tag() + repr(TRIALS)).encode()).hexdigest()
+        saved = store.get("fields") if store else None
+        if saved and saved["version"] == version:
+            self.sharp = {tuple(map(tuple, spot[:1])) + tuple(spot[1:]) for spot in saved["sharp"]}
+            self.deaf.update({tuple(map(tuple, spot[:1])) + tuple(spot[1:]): set(range(DEAF_AFTER)) for spot in saved["deaf"]})
+            return
+        for entry in source.handlers(self.code):
+            fields, request = source.text_fields(self.code, entry)
+            for where, name in fields:
+                if where not in ("query", "json"):
+                    continue
+                place, sinks = (entry.method, route_shape(request["path"])), []
+                if "HTMLResponse" not in entry.source:
+                    sinks = [source.fill_route(sink.route, {}) for sink in source.stored_sinks(self.code, entry)]
+                for text in TRIALS:
+                    tried = {**request, where: {**request[where], name: text}}
+                    answer = await sandbox.prove(self.code, {"attack_type": "sqli", "requests": [tried], "spots": [{"where": where, "name": name}], "sink_paths": sinks})
+                    for kind, arrived in answer.get("reach", {}).items():
+                        spot = (place, where, name, kind)
+                        if arrived:
+                            self.sharp.add(spot)
+                        else:
+                            self.deaf.setdefault(spot, set()).add(hash(text))
+        if store:
+            store.put("fields", {"version": version, "sharp": list(self.sharp), "deaf": [spot for spot, texts in self.deaf.items() if len(texts) >= DEAF_AFTER]})
+
+    def may_harm(self, captured, signals):
+        """Whether something odd was written where this kind of oddness is dangerous. Then even a weak sign is worth a look."""
+        place = (captured["method"], route_shape(captured["path"]))
+        return any(signal.score >= config.REVIEW_AT and (place, signal.where, signal.name, signal.attack_type) in self.sharp for signal in signals)
 
     async def judge(self, captured, signals, token="", latest=None):
         top = signals[0]
@@ -74,12 +114,12 @@ class Prover:
         if key in self.known:
             return self._count({**self.known[key], "how": "judged before", "seconds": 0.0})
         if key not in self.running and len(self.running) >= WAITING:
-            return self._count(verdict("unclear", "The sandbox is busy", "not replayed"))
+            return self._count(verdict("unclear", "The sandbox is busy", TOO_LATE))
         task = self.running.get(key) or self.running.setdefault(key, asyncio.create_task(self._replay(captured, top, spots, bool(token))))
         try:
             result = await asyncio.wait_for(asyncio.shield(task), config.PROOF_SECONDS)
         except asyncio.TimeoutError:
-            return self._count(verdict("unclear", f"No verdict within {config.PROOF_SECONDS} seconds", "sandbox replay", config.PROOF_SECONDS))
+            return self._count(verdict("unclear", f"No verdict within {config.PROOF_SECONDS} seconds", TOO_LATE, config.PROOF_SECONDS))
         finally:
             if task.done():
                 self.running.pop(key, None)
@@ -132,12 +172,20 @@ class Prover:
             return verdict("unclear", f"{top.reason}. That is odd, not harmful", "measured")
         if not await asyncio.to_thread(self.ordinary, token):
             return verdict("inert", "An administrator may read this", "looked up")
-        found = [{"method": "GET", "path": path, "query": query, "authenticated": True}  # the copy is small: page 40 of the real list is empty there
-                 for path in [captured["path"], *latest.get("paths", [])][:12] for query in ((captured.get("query"), None) if captured.get("query") else (None,))]
+        if top.name == "secrets" and top.score >= config.TRAP_AT:
+            return verdict("proven", top.reason, "measured")
+        # The copy is small: page 40 of the real list is empty there, and there is no order 4711.
+        paths = [captured["path"], *latest.get("paths", [])][:8]
+        paths += [re.sub(r"/\d+(?=/|$)", f"/{number}", captured["path"], count=1) for number in range(1, 5)] if top.attack_type == "idor" else []
+        found = [{"method": "GET", "path": path, "query": query, "authenticated": True}
+                 for path in paths for query in ((captured.get("query"), None) if captured.get("query") else (None,))]
+        if captured["method"] != "GET" or captured.get("others"):
+            found.insert(0, {"method": captured["method"], "path": captured["path"], "query": captured.get("query"), "json": captured.get("json"), "authenticated": True,
+                             "sent": {name: value for name, value in (captured.get("others") or {}).items() if name != "authorization"}})
         started = time.perf_counter()
         try:
             answer = await asyncio.wait_for(sandbox.reproduce(self.code, {"attack_type": top.attack_type, "requests": found, "only_captured": True}, warm=True), config.PROOF_SECONDS)
         except (sandbox.SandboxUnavailable, asyncio.TimeoutError) as error:
-            return verdict("unclear", f"No verdict from the sandbox: {error or 'too slow'}", "not replayed")
+            return verdict("unclear", f"No verdict from the sandbox: {error or 'too slow'}", TOO_LATE if isinstance(error, asyncio.TimeoutError) else "not replayed")
         name = "proven" if answer.get("reproduced") else "inert"
         return verdict(name, f"{top.reason}. As a stranger: {answer['reason']}", "sandbox replay", time.perf_counter() - started, answer.get("log", ()))

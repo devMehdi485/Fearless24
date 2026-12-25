@@ -66,8 +66,10 @@ def test_honest_visitors_never_pay_for_a_paranoid_model(paranoid):
 def test_a_real_attack_the_rules_underrate_is_proven_and_trapped(paranoid):
     attacker = {"x-forwarded-for": "203.0.113.77", "user-agent": "curl/8.10"}
     login = {"username": "admin' or username glob 'admin", "password": "x"}
-    assert paranoid.shop.post("/api/login", json=login, headers=attacker).status_code == 200  # the hole is real
+    paranoid.shop.post("/api/login", json=login, headers=attacker)
+    first = next(item for item in paranoid.console.get("/api/state").json()["traffic"] if item["ip"] == "203.0.113.77")
+    assert first["route"] == "decoy"  # proven before it reached the shop, so the very first try won nothing real
     state = paranoid.until(lambda s: any(i["status"] == "patch_ready" for i in s["incidents"]), 150, "the patch")  # a busy computer runs the sandbox ten times slower
     caught = next(item for item in state["incidents"] if item["status"] == "patch_ready")
-    assert any("did real damage" in entry["note"] for entry in caught["timeline"])
+    assert caught["proof"]["verdict"] == "proven" and any("Proven first" in entry["note"] for entry in caught["timeline"])
     assert state["status"]["quarantined"] == ["203.0.113.77"]

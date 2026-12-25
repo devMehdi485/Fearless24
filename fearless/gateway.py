@@ -5,11 +5,15 @@ Per request, in order:
   2. signatures, approved rules, memory, bait     -> about a millisecond, no model
   3. certain? Then proof.py plays the request in the sandbox. Proven: the visitor moves to the decoy.
      Harmless there: the real site answers after all. No verdict: this one request goes to the decoy.
-  4. otherwise the real site answers, and the last minute is looked at. What is certain now is proven the same way
+  4. otherwise the real site answers. What the answer carries out (leaks.py) and the last minute are looked at before
+     the visitor gets it. What is certain now is proven the same way
   5. a copy goes to the agents through the event bus, after the fact
 
 A site whose code cannot be run here has no sandbox. There a request that is certainly an attack is refused, and a
 visitor is only locked out for what no customer does, see _isolate.
+
+Anybody can make an honest visitor's browser send an attack: with a link, or with a picture on another website. Such a
+request is refused like any other, but its sender is not moved anywhere, and never gets an answer with the script in it.
 
 In observe mode every visitor reaches the real site, and the event says what would have been stopped.
 """
@@ -32,8 +36,10 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from . import config
-from .capture import browser_fingerprint, capture, redact, route_shape, session_token, short_hash, tracked_address, trusted, unknown_proxy, visitor_address
+from .capture import browser_fingerprint, capture, redact, route_shape, sent_from, session_token, short_hash, tracked_address, trusted, unknown_proxy, visitor_address
 from .detect import Behaviour, Signal, inspect, sign_in, values_of
+from .leaks import Leaks
+from .proof import TOO_LATE
 
 log = logging.getLogger("fearless.gateway")
 METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
@@ -120,6 +126,7 @@ class Gateway:
         self.held_back = deque(maxlen=200)  # milliseconds that requests waited for a verdict
         self.quarantine = Quarantine(policy.store)
         self.behaviour = Behaviour(odd=config.ODD, usual=lambda kind, route: policy.habits.usual(kind, route), learn=policy.learn)
+        self.leaks = Leaks(short_hash)
         self.overhead = deque(maxlen=1000)  # milliseconds added to requests that reached the real site
         self.strikes = {}  # visitor -> {spot of the site: when an attack on it was stopped}
         self.minute, self.count = 0, defaultdict(int)  # requests per address in the current minute
@@ -195,7 +202,7 @@ class Gateway:
             signals.insert(0, rule)
         bait = self.honeypot.bait_in((value for _, _, value in values_of(captured)), token)
         if bait:
-            signals.insert(0, Signal("honeytoken", 99, f"used a {bait[0]}", "json", "", bait[1][:200]))
+            signals.insert(0, Signal("honeytoken", 99, f"used a {bait[0]}", "header" if bait[1] == "session token" else "json", "", bait[1][:200]))
         match = None
         if signals and signals[0].score >= config.REVIEW_AT:
             match = self.memory.recognise(signals[0])
@@ -241,7 +248,9 @@ class Gateway:
         except ClientDisconnect:
             return Response(status_code=408, headers={"connection": "close"})
         started = time.perf_counter()
-        reference, visitor, observing = uuid.uuid4().hex[:12], f"{ip}|{client}", self.policy.observing
+        reference, observing, (origin, website) = uuid.uuid4().hex[:12], self.policy.observing, sent_from(request)
+        # What another website makes a browser do is counted apart, so that it adds nothing to what its owner does here.
+        visitor = f"{ip}|{client}" + ("|elsewhere" if origin == "elsewhere" else "")
         token = session_token(request)
         session = short_hash(token)
         try:
@@ -252,15 +261,15 @@ class Gateway:
             return Response("Request too large", 413)  # a file may pass half checked, a form or JSON may not
         held = not observing and self.quarantine.holds(ip, client, session)
         overhead, answer, engine, proof = time.perf_counter() - started, {}, "", None
-        if self.prover and not held and not observing and (certain or signals and signals[0].score >= config.INVESTIGATE_AT):
+        if self.prover and not held and not observing and (certain or signals and (signals[0].score >= config.INVESTIGATE_AT or self.prover.may_harm(captured, signals))):
             proof, signals, certain = await self._prove(captured, signals, token, certain)
         stop, diverted = held or (certain and not observing), False
         limited = None if stop or observing else self._too_many(captured, visitor)
 
         if stop:
             route = "decoy"
-            diverted = certain and not held and self._isolate(ip, client, session, token, signals, captured, proof)
-            response, engine, size = await self._decoy(request, body, captured, reference)
+            diverted = certain and not held and self._isolate(ip, client, session, token, signals, captured, proof, origin)
+            response, engine, size = await self._decoy(request, body, captured, reference, plain=not held and self._maybe_a_victim(request, signals, origin))
         elif limited:
             route, (response, size) = "limited", self._refuse(limited)
         else:
@@ -268,18 +277,19 @@ class Gateway:
             response, size = await self._forward(self.live.url, request, body, address, rest)
             answer = {name: response.headers.get(name, "") for name in ("content-type", "location")}
             checked = time.perf_counter()
-            signals = self._after(captured, signals, visitor, response.status_code, size, answer)
+            signals = self._after(captured, signals, visitor, response.status_code, size, answer, token, session, getattr(response, "page", b""))
             overhead += time.perf_counter() - checked
-            if signals and signals[0].score >= config.TRAP_AT and not certain:
-                certain = True
+            taken = self.prover and signals and signals[0].score >= config.INVESTIGATE_AT and signals[0].where == "behaviour" and signals[0].attack_type in ("idor", "exfiltration")
+            if signals and (signals[0].score >= config.TRAP_AT or taken and not observing) and not certain:
+                certain = signals[0].score >= config.TRAP_AT
                 if self.prover and not observing:
                     proof, signals, certain = await self._prove(captured, signals, token, certain)
             limited = None if observing else self._over_limit(captured)
             if certain and not observing:
                 # The real answer is discarded here, so this one never leaves the building.
                 await self._discard(response)
-                diverted, route = self._isolate(ip, client, session, token, signals, captured, proof), "decoy"
-                response, engine, size = await self._decoy(request, body, captured, reference)
+                diverted, route = self._isolate(ip, client, session, token, signals, captured, proof, origin), "decoy"
+                response, engine, size = await self._decoy(request, body, captured, reference, plain=self._maybe_a_victim(request, signals, origin))
             elif limited:
                 await self._discard(response)
                 route, (response, size) = "limited", self._refuse(limited)
@@ -294,7 +304,7 @@ class Gateway:
             "diverted": diverted, "would_stop": certain and observing, "score": signals[0].score if signals else 0,
             "signals": [signal.as_dict() for signal in signals[:6]], "memory": match, "overhead_ms": round(overhead * 1000, 2),
             "failed_sign_in": bool(self.behaviour.latest.get("failed_sign_in")) and route == "app",
-            "proof": proof,
+            "proof": proof, "origin": origin, "website": website,
         }
         if route == "decoy":
             self.honeypot.record(event, engine)
@@ -309,7 +319,8 @@ class Gateway:
         if proof["verdict"] == "proven":  # no longer a suspicion
             signals[0].score = max(signals[0].score, 95)
         if proof["verdict"] != "inert":
-            return proof, signals, certain or proof["verdict"] == "proven"
+            # A flood must not get through only because the sandbox could not keep up with it.
+            return proof, signals, certain or proof["verdict"] == "proven" or proof["how"] == TOO_LATE and signals[0].score >= config.INVESTIGATE_AT
         for signal in signals:
             if signal.attack_type != "prompt_injection":  # harmless for the site, but it may be meant for our own agents
                 signal.score = min(signal.score, config.REVIEW_AT - 1)
@@ -317,42 +328,51 @@ class Gateway:
 
     def _offer(self, visitor, captured, response, answer):
         """Notes which records the site offered to this visitor. Compressed pages are read too, long ones are not."""
-        kind, body = answer.get("content-type", ""), getattr(response, "body", b"")
+        kind, body = answer.get("content-type", ""), getattr(response, "page", b"")
         if not captured.get("authenticated") or not ("json" in kind or "html" in kind) or not 0 < len(body) <= 200_000:
             return
-        if response.headers.get("content-encoding", "") == "gzip":
-            try:
-                body = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(body, 400_000)
-            except zlib.error:
-                return
         self.behaviour.offer(visitor, body.decode("utf-8", errors="replace"))
 
-    def _after(self, captured, signals, visitor, status, size, answer):
+    def _after(self, captured, signals, visitor, status, size, answer, token="", session="", page=b""):
         """Adds what the site's answer and the last minute say about a request that was let through."""
         if status not in (404, 410):  # the page exists here, so asking for it is no probing
             signals = [signal for signal in signals if signal.reason != "probing for sensitive files"]
         try:
-            behaviour = self.policy.heed(captured, self.behaviour.observe(visitor, captured, status, size, answer))
+            account = sign_in(captured)
+            loot = self.leaks.look(captured, token, session, status, answer.get("content-type", ""), page, signing_in=account is not None)
+            loot["odd"] = bool(signals) and signals[0].score >= config.REVIEW_AT
+            if account and loot["odd"] and loot["names"] and account not in loot["names"]:
+                signals = [Signal("sqli", 92, "signed in as somebody else than the name that was typed", signals[0].where, signals[0].name, signals[0].value), *signals]
+            behaviour = self.policy.heed(captured, self.behaviour.observe(visitor, captured, status, size, answer, loot))
         except Exception:
             log.exception("The behaviour of a visitor could not be checked")
             self.problems["own_errors"] += 1
             behaviour = []
         return sorted([*signals, *behaviour], key=lambda signal: -signal.score)
 
-    def _isolate(self, ip, client, session, token, signals, captured, proof):
+    @staticmethod
+    def _maybe_a_victim(request, signals, origin):
+        """Whether the sender may have been sent here by the attacker. They get a plain refusal: the decoy would hand
+        them the attacker's script, under the address of the real site."""
+        return origin != "self" or request.method in ("GET", "HEAD") and signals[0].attack_type == "xss"
+
+    def _isolate(self, ip, client, session, token, signals, captured, proof, origin="self"):
         """Moves a visitor to the decoy for a while, once there is proof.
 
         Where nothing can be replayed, three things count: use of bait, a minute that no person can have typed, and
-        attacks on several different spots of the site. Anything less only costs the visitor the one request."""
-        if self.prover:
-            if proof["verdict"] != "proven":
-                return False
-        elif signals[0].score < 98 or signals[0].where != "behaviour" and signals[0].attack_type != "honeytoken":
-            now, visitor, top = time.time(), f"{ip}|{client}", signals[0]
+        attacks on several different spots of the site. Anything less only costs the visitor the one request.
+        The same goes for somebody who may have followed a link: only several different attacks speak against them."""
+        top = signals[0]
+        if origin == "elsewhere" or self.prover and proof["verdict"] != "proven":
+            return False
+        link = top.where not in ("behaviour", "header", "cookie") and (origin == "link" or captured["method"] == "GET" and top.attack_type == "xss")
+        clear = bool(self.prover) or top.score >= 98 and (top.where == "behaviour" or top.attack_type == "honeytoken")
+        if link or not clear:
+            now, visitor = time.time(), f"{ip}|{client}"
             if len(self.strikes) > 10_000:
                 self.strikes = {key: spots for key, spots in self.strikes.items() if max(spots.values()) > now - STRIKES}
             spots = {spot: at for spot, at in self.strikes.get(visitor, {}).items() if at > now - STRIKES}
-            spots["" if top.where == "behaviour" else f"{route_shape(captured['path'])} {top.where} {top.name}"] = now
+            spots["" if top.where == "behaviour" else short_hash(top.value) if clear else f"{route_shape(captured['path'])} {top.where} {top.name}"] = now
             self.strikes[visitor] = spots
             if len(spots) < SPOTS:
                 return False
@@ -427,10 +447,11 @@ class Gateway:
         raw = b"".join(chunks)
         response = Response(raw, reply.status_code) if whole else StreamingResponse(self._passing(chunks, stream, reply, done), reply.status_code)
         response.upstream, response.done = reply, done
+        response.page = self._unpacked(raw, reply)  # what the visitor really gets to read. Compression would hide nine tenths of it
         response.raw_headers = [(name.lower(), self._own_address(name, value)) for name, value in reply.headers.raw if name.lower() not in NOT_RETURNED]
         if whole and request.method != "HEAD" and not announced and reply.status_code not in (204, 304):
             response.raw_headers.append((b"content-length", str(size).encode()))
-        return response, self._unpacked(raw, reply) if whole else max(size, int(announced) if announced.isdigit() else 0)
+        return response, len(response.page) if whole else max(size, int(announced) if announced.isdigit() else 0)
 
     def _own_address(self, name, value):
         """A site that redirects to its own internal address would lead visitors around the gateway."""
@@ -440,13 +461,12 @@ class Gateway:
 
     @staticmethod
     def _unpacked(raw, reply):
-        """How much the visitor really gets to read. Compression would hide nine tenths of it."""
         if reply.headers.get("content-encoding", "").lower() != "gzip" or not raw:
-            return len(raw)
+            return raw
         try:
-            return len(zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, 50 * BUFFERED))
+            return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, 50 * BUFFERED)
         except zlib.error:
-            return len(raw)
+            return raw
 
     async def _upload(self, start, rest):
         size = len(start)
@@ -480,11 +500,11 @@ class Gateway:
         rule["hits"] += 1
         return Response("Too many requests. Please try again in a minute.", 429, {"retry-after": "60"}), 0
 
-    async def _decoy(self, request, body, captured, reference):
-        page = await self.honeypot.page(request.method, captured["path"])
+    async def _decoy(self, request, body, captured, reference, plain=False):
+        page = None if plain else await self.honeypot.page(request.method, captured["path"])
         if page:
             return Response(page["body"], page["status"], media_type=page["content_type"]), page["engine"], len(page["body"])
-        if not self.honeypot.url:  # a real site has no double, so the request simply ends here
+        if plain or not self.honeypot.url:  # a real site has no double, so the request simply ends here
             if "html" in request.headers.get("accept", ""):
                 return Response(BLOCK_PAGE.format(reference=reference), 403, media_type="text/html"), "block page", 0
             return JSONResponse({"error": "Request refused", "reference": reference}, 403), "block page", 0

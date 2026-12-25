@@ -192,6 +192,12 @@ def _keys(body):
         stack += [child for child in (node.values() if isinstance(node, dict) else node) if isinstance(child, (dict, list))]
 
 
+# "../" also occurs in what people write. Here the whole value is a path, and it goes up.
+CLIMB = re.compile(r"(?=.*(?:^|[\\/])\.\.(?:[\\/]|$))[\w.~\\/%@+-]{3,500}")
+FILE_FIELD = re.compile(r"file|path|doc|page|template|tpl|include|folder|dir|download|attachment|image|img|src|resource|asset|theme|view|layout|module|lang|locale|log|report|manual|name$", re.I)
+TO_A_FILE = re.compile(r"[^\\/.]\.\w{1,8}$|[\\/](?:etc|proc|var|private|secrets?|conf(?:ig)?|windows|root|home|\.\w+)(?:[\\/]|$)", re.I)
+
+
 def inspect(request):
     """Signature evidence for one request, strongest first."""
     signals = []
@@ -223,6 +229,9 @@ def inspect(request):
         if found := AGENT_MANIPULATION.search(text):
             signals.append(Signal("prompt_injection", 75, "text addressed to an AI agent", where, name, value if len(value) <= 2000 else text[max(0, found.start() - 200):][:2000]))
     for where, name, value in values_of(request):
+        if where in ("query", "json", "form", "cookie") and isinstance(value, str) and len(value) <= 500 and (".." in value or "%2e" in value.lower()) and CLIMB.fullmatch(climbing := _decode(value)):
+            told = FILE_FIELD.search(name.rpartition(".")[2]) and TO_A_FILE.search(climbing)
+            signals.append(Signal("path_traversal", 88 if told else 40, "path that leaves its folder", where, name, value))
         if where in ("query", "json", "form") and isinstance(value, str) and "'" in value and value.count("'") % 2 == 1:
             signals.append(Signal("sqli", 15, "unbalanced quote", where, name, value[:2000]))
             if len(signals) > 500:
@@ -356,7 +365,7 @@ ASSET = re.compile(r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|
 DATA = re.compile(r"json|csv|xml|spreadsheet", re.I)
 # How much of something one visitor does in a minute before it looks odd. A busy site gets higher limits
 # from config, and pages where honest visitors do more than that get theirs from habit.
-ODD = {"records": 5, "kilobytes": 16, "missing": 25, "accounts": 12}
+ODD = {"records": 5, "kilobytes": 16, "missing": 25, "accounts": 12, "people": 10, "foreign": 1, "secrets": 1}
 # Where a page names the records it offers: "id": 17, or a link to /orders/17
 OFFERED = re.compile(r"\"\w{0,30}(?:id|number|no|ref|key|pk)\"\s*:\s*\"?(\d{1,18})\b|/(\d{1,18})(?=[/\"'?#&<\s]|$)", re.I)
 
@@ -466,8 +475,25 @@ class Behaviour:
         """Failed sign-ins of the last minute, by this visitor and on this account."""
         return len(self._recent(self.failed_logins, visitor)), len(self._recent(self.failed_accounts, account)) if account else 0
 
-    def observe(self, visitor, request, status, size, answer=None):
-        """`answer` holds the headers of the site's reply."""
+    def _loot(self, visitor, request, route, loot):
+        """What an answer carries out, see leaks.py. Pages that show such things to everybody have it as a habit."""
+        path = request["path"]
+        if loot.get("secrets"):
+            count = self._measure("secrets", visitor, path, 1, len)
+            if count >= self.limit("secrets", path):
+                yield Signal("exfiltration", 97 if loot.get("odd") else 70, f"the answer held {' and '.join(loot['secrets'])}", "behaviour", "secrets", path)
+        if loot.get("people", 0) > 1 and (request.get("authenticated") or loot.get("odd") or request.get("query") or request.get("json")):
+            count = self._measure("people", visitor, path, loot["people"], sum)
+            if count >= self.limit("people", path):
+                yield Signal("exfiltration", 70, f"{count} e-mail addresses read from {path} in a minute", "behaviour", "", path)
+        if loot.get("foreign") and not self._public(route or path):
+            count = self._measure("foreign", visitor, route or path, path, lambda found: len(set(found)))
+            if count >= self.limit("foreign", route or path):
+                self.latest["paths"] = [path]
+                yield Signal("idor", 70, f"{'a record' if count == 1 else f'{count} records'} of somebody else on {route or path}", "behaviour", "", route or path)
+
+    def observe(self, visitor, request, status, size, answer=None, loot=None):
+        """`answer` holds the headers of the site's reply, `loot` what leaks.py found in it."""
         self._sweep()
         self.latest = {}
         signals, path, answer = [], request["path"], answer or {}
@@ -510,6 +536,7 @@ class Behaviour:
             odd = self.limit("kilobytes", path)
             if total >= odd:
                 signals.append(Signal("exfiltration", 92 if total >= 2.5 * odd else 68, f"{total} kB read from {path} in a minute", "behaviour", "", path))
+        signals += self._loot(visitor, request, route, loot or {})
         if status == 404 and not ASSET.search(path):
             count = self._measure("missing", visitor, "", path, lambda found: len(set(found)))
             odd = self.limit("missing", "")

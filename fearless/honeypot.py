@@ -67,11 +67,12 @@ class Honeypot:
         self.people_engine = "model" if people else "generator"
         code, password = f"NOVA-{secrets.token_hex(3).upper()}", "nv-" + secrets.token_hex(6)
         seed.create(self.database, people or seed.fake_people(180, seed=secrets.randbits(32), domain="novashop-mail.com"),
-                    users=[("admin", secrets.token_hex(12), "admin")], staff_code=code)
+                    users=[("admin", secrets.token_hex(12), "admin")], staff_code=code, seed=secrets.randbits(32))
         self._collect_bait()
         self.plant(code, "decoy staff code")
         self.plant(password, "decoy supplier password")
         self.toolbox = Toolbox("decoy", seed.files(password))
+        await self.toolbox.open()
         self.box = asyncio.create_task(self.toolbox.start())
         self.app = await AppProcess("decoy", source, self.database, self.toolbox.settings).start()
 

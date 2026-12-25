@@ -8,7 +8,7 @@ import hashlib
 import ipaddress
 import json
 import re
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 
 from . import config
 from .detect import UNSIGNED, Signal
@@ -51,6 +51,31 @@ def visitor_address(request):
         return peer
     chain = [item.strip()[:45] for item in request.headers.get("x-forwarded-for", "").split(",") if item.strip()]
     return next((item for item in reversed(chain) if not trusted(item)), chain[0] if chain else peer)
+
+
+def sent_from(request):
+    """Whose idea a request was, as far as its browser tells: returns (kind, name of the other website).
+
+    "elsewhere": another website made the browser send it, or a picture or frame in some page did. Whoever sits in front
+                 of that browser knows nothing of it.
+    "link":      a page was opened. The address may have been typed, or it was a link that somebody else prepared.
+    "self":      a form, or a program without a browser.
+    An attacker can pretend to be any of them. So this never decides whether a request is stopped, only whether its
+    sender is locked out for it.
+    """
+    headers, reading = request.headers, request.method in ("GET", "HEAD")
+    page = headers.get("origin", "") if headers.get("origin", "null") != "null" else headers.get("referer", "")
+    try:
+        host = (urlsplit(page).hostname or "")[:120]
+        own = urlsplit("//" + headers.get("host", "")).hostname or ""
+    except ValueError:
+        host = own = ""
+    site = headers.get("sec-fetch-site", "").lower()
+    if site in ("cross-site", "same-site") or not site and host and host != own:
+        return "elsewhere", host if host != own else ""
+    if not site or not reading:
+        return "self", ""
+    return ("link", "") if headers.get("sec-fetch-dest", "document").lower() in ("document", "empty") else ("elsewhere", "")
 
 
 def unknown_proxy(request):

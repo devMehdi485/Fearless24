@@ -197,7 +197,7 @@ def test_exports_are_complete(story):
     folder = story.folder / "exports" / item["id"]
     assert {path.name for path in folder.iterdir()} == {"report.md", "evidence.json", "fix.patch", "pull-request.md"}
     assert "+        \"SELECT id, name, description, price FROM products WHERE public = 1 AND name LIKE ?\"" in (folder / "fix.patch").read_text(encoding="utf-8")
-    data = story.console.post("/api/dataset/export").json()
+    data = story.console.post("/api/dataset/export").json()["exported"]
     assert data["attacks"] >= 8 and data["honest"] >= 8
 
 
