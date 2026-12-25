@@ -571,3 +571,51 @@ def test_totals_survive_a_power_cut(tmp_path):
     again = Store(tmp_path / "fearless.db")
     assert again.totals["requests"] == 2 and again.totals["trapped"] == 2
     again.close()
+
+
+# --- what a visitor may not claim, and what other systems read along ---------------------------
+def bare_gateway(store, **live):
+    from types import SimpleNamespace
+
+    gate = Gateway(SimpleNamespace(**{"remote": True, "url": "http://127.0.0.1:1", "busy": lambda: lambda: None, **live}), SimpleNamespace(bait_in=lambda values, token: None, url="", record=lambda *_: None), SimpleNamespace(recognise=lambda _: None),
+                   SimpleNamespace(publish=lambda event: None), Policy(store))
+    return gate
+
+
+def test_a_visitor_cannot_speak_for_the_servers_in_front(store, monkeypatch):
+    gate = bare_gateway(store)
+    sent = [(b"host", b"bank.example"), (b"x-original-url", b"/admin"), (b"X-Middleware-Subrequest".lower(), b"middleware"), (b"remote-user", b"root"), (b"cf-connecting-ip", b"10.0.0.1"), (b"x-requested-with", b"fetch")]
+    request = WebRequest({"type": "http", "method": "GET", "path": "/", "query_string": b"", "scheme": "https", "server": ("x", 1), "client": ("198.51.100.7", 5), "headers": sent})
+    passed = dict(gate._headers(request, "198.51.100.7", True))
+    assert not {"x-original-url", "x-middleware-subrequest", "remote-user"} & set(passed) and passed["cf-connecting-ip"] == b"198.51.100.7" and passed["x-requested-with"] == b"fetch"
+    monkeypatch.setattr(config, "PASS_HEADERS", {"remote-user"})
+    assert dict(gate._headers(request, "198.51.100.7", True))["remote-user"] == b"root"
+
+
+@pytest.mark.parametrize("closed,mode,status", [(0, "protect", 502), (1, "protect", 503), (1, "observe", 502)])
+def test_what_happens_when_a_check_breaks_is_the_owners_choice(store, monkeypatch, closed, mode, status):
+    gate = bare_gateway(store)
+    gate.policy.switch(mode, "chief")
+    monkeypatch.setattr(config, "FAIL_CLOSED", closed)
+    monkeypatch.setattr(gate, "judge", lambda *_: 1 / 0)
+
+    async def ask():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gate.app), base_url="http://x") as visitor:
+            reply = await visitor.get("/")
+        await gate.close()
+        return reply.status_code
+
+    assert asyncio.run(ask()) == status and gate.problems["own_errors"] == 1  # 502: it went on to the site, which does not exist here
+
+
+def test_other_systems_can_read_along(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "EVENT_LOG", str(tmp_path / "events.jsonl"))
+    store = Store(tmp_path / "fearless.db")
+    event = {"id": "x", "at": time.time(), "ip": "192.0.2.1", "client": "", "status": 403, "route": "decoy", "diverted": True, "score": 95, "overhead_ms": 1, "memory": None, "signals": [{"attack_type": "sqli", "reason": "100% sure\nreally"}],
+             "request": {"method": "GET", "path": "/é"}}
+    store.add_traffic(event)
+    store.add_traffic({**event, "route": "app", "score": 0, "signals": []})
+    store.audit("chief", "approved a rule")
+    store.close()
+    lines = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [line["kind"] for line in lines] == ["traffic", "decision"] and lines[0]["path"] == "/é" and lines[0]["finding"] == "100% sure\nreally" and lines[1]["who"] == "chief"

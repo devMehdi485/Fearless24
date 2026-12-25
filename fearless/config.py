@@ -38,6 +38,8 @@ GATEWAY_HOST = _get("GATEWAY_HOST", HOST)
 GATEWAY_PORT = _int("GATEWAY_PORT", 8080)  # what visitors use
 CONSOLE_HOST = _get("CONSOLE_HOST", HOST)
 CONSOLE_PORT = _int("CONSOLE_PORT", 9000)  # the SOC dashboard, never routed through the gateway
+# With these two files Fearless24 speaks HTTPS itself. Usually a web server in front does that.
+TLS_CERT, TLS_KEY = _get("TLS_CERT"), _get("TLS_KEY")
 TWO_FACTOR = _int("CONSOLE_TWO_FACTOR", 0)  # 1: whoever signs in needs an authenticator app before anything else
 CONSOLE_NAMES = {"127.0.0.1", "localhost", *_list("CONSOLE_NAMES")}  # host names the dashboard answers to
 CONSOLE_HTTPS = _int("CONSOLE_HTTPS", 0)  # 1 when a proxy in front of the dashboard speaks HTTPS
@@ -55,6 +57,14 @@ SESSION_COOKIES = set(_list("SESSION_COOKIES"))  # empty: recognised by their us
 
 INSPECT_BYTES = _int("INSPECT_KB", 1024) * 1024  # longer JSON and forms are refused, longer files pass after the first part
 MAX_UPLOAD = _int("MAX_UPLOAD_MB", 100) * 1024 * 1024
+FAIL_CLOSED = _int("FAIL_CLOSED", 0)  # 1: a request that could not be checked, because of a defect in here, is refused. 0: it passes
+EVENT_LOG = _get("EVENT_LOG")  # a file that gets one line of JSON for each suspicious request and each decision, for a SIEM
+PASS_HEADERS = set(_list("PASS_HEADERS"))  # headers that say who is signed in and that a proxy of yours really sets
+MAX_MESSAGE = _int("MAX_MESSAGE_MB", 16) * 1024 * 1024  # of a live connection. It is held back in memory until it is complete
+CONNECTIONS_PER_ADDRESS = _int("CONNECTIONS_PER_ADDRESS", 200)  # at the same time, trusted proxies excepted. 0 means no limit
+HEADER_SECONDS = _int("HEADER_SECONDS", 20)  # how long a visitor may take to say what they want
+BODY_SECONDS = _int("BODY_SECONDS", 30)  # how long an upload may pause
+MESSAGES_PER_MINUTE = _int("MESSAGES_PER_MINUTE", 6000)  # on one live connection. 0 means no limit
 REQUESTS_PER_MINUTE = _int("REQUESTS_PER_MINUTE", 3000)  # for one address, 0 means no limit
 SITE_TIMEOUT = _int("SITE_TIMEOUT", 60)  # seconds to wait for the protected site
 # What one visitor may do in a minute before it looks odd. The demo shop is small, a real site is not.

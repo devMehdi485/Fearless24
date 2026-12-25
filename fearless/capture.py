@@ -37,7 +37,7 @@ def route_shape(path):
 
 
 # --- who is asking --------------------------------------------------------------------
-def _trusted(address):
+def trusted(address):
     try:
         return any(ipaddress.ip_address(address) in network for network in config.TRUSTED_PROXIES)
     except ValueError:
@@ -47,10 +47,10 @@ def _trusted(address):
 def visitor_address(request):
     """The last address in the chain that is not one of our own proxies. Anything before it could be invented."""
     peer = request.client.host if request.client else "unknown"
-    if not _trusted(peer):
+    if not trusted(peer):
         return peer
     chain = [item.strip()[:45] for item in request.headers.get("x-forwarded-for", "").split(",") if item.strip()]
-    return next((item for item in reversed(chain) if not _trusted(item)), chain[0] if chain else peer)
+    return next((item for item in reversed(chain) if not trusted(item)), chain[0] if chain else peer)
 
 
 def unknown_proxy(request):
@@ -59,7 +59,7 @@ def unknown_proxy(request):
         peer = ipaddress.ip_address(request.client.host)
     except (AttributeError, ValueError):
         return False
-    return "x-forwarded-for" in request.headers and peer.is_private and not _trusted(str(peer))
+    return "x-forwarded-for" in request.headers and peer.is_private and not trusted(str(peer))
 
 
 def tracked_address(address):

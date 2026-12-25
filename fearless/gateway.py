@@ -32,13 +32,18 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from . import config
-from .capture import browser_fingerprint, capture, redact, route_shape, session_token, short_hash, tracked_address, unknown_proxy, visitor_address
+from .capture import browser_fingerprint, capture, redact, route_shape, session_token, short_hash, tracked_address, trusted, unknown_proxy, visitor_address
 from .detect import Behaviour, Signal, inspect, sign_in, values_of
 
 log = logging.getLogger("fearless.gateway")
 METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 NOT_PASSED_ON = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade",
                  "host", "content-length", "accept-encoding", "forwarded", "x-real-ip", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"}
+# What only the servers in front of a site may say. A visitor who sends it wants to be somebody else, or somewhere else:
+# the page behind the login, the internal network, the administrator. Frameworks have fallen for each of these.
+ONLY_OURS = {"x-original-url", "x-rewrite-url", "x-original-uri", "x-middleware-subrequest", "x-forwarded-server", "x-forwarded-user", "x-forwarded-email", "x-forwarded-groups", "x-forwarded-preferred-username",
+             "x-forwarded-access-token", "x-remote-user", "remote-user", "x-authenticated-user", "x-auth-request-user", "x-auth-request-email", "x-auth-request-groups", "x-webauth-user", "x-ssl-client-verify", "x-ssl-client-s-dn", "x-client-cert", "proxy"}
+ADDRESSES = {"true-client-ip", "cf-connecting-ip", "x-client-ip", "x-cluster-client-ip", "x-originating-ip", "x-remote-ip", "x-remote-addr", "client-ip", "fastly-client-ip"}  # these are told the truth
 NOT_RETURNED = (b"transfer-encoding", b"connection", b"keep-alive", b"server", b"date")
 BUFFERED = 1_000_000  # answers up to this size are held back until the behaviour checks are done
 SLOW_CHECK = 32_000  # bytes from which the checks run beside the event loop, so other visitors do not wait
@@ -52,6 +57,22 @@ BLOCK_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name=
 
 class TooLarge(Exception):
     pass
+
+
+class Unchecked(Exception):
+    """A defect in here kept a request from being checked, and the owner wants nothing to pass unchecked."""
+
+
+async def _in_time(stream):
+    """The pieces of an upload, as long as they keep coming. Somebody who sends one byte an hour is not uploading."""
+    while True:
+        try:
+            chunk = await asyncio.wait_for(anext(stream), config.BODY_SECONDS)
+        except StopAsyncIteration:
+            return
+        except asyncio.TimeoutError:
+            raise ClientDisconnect from None
+        yield chunk
 
 
 class Quarantine:
@@ -104,6 +125,7 @@ class Gateway:
         self.minute, self.count = 0, defaultdict(int)  # requests per address in the current minute
         self.problems = {"unreachable": 0, "own_errors": 0, "flooding": 0, "unknown_proxy": ""}
         self.site_up = True
+        self.open, self.inside = defaultdict(int), {}  # connections per address, and the address of each connection
         self.checking = asyncio.Semaphore(1)  # long requests wait for each other, so that nobody else waits for them
         # The visitors' cookies are theirs. A client that remembered them would sign everybody in as the last visitor.
         no_cookies = CookieJar(DefaultCookiePolicy(allowed_domains=[]))
@@ -114,13 +136,31 @@ class Gateway:
             del self.http.headers[name]
         self.app = Starlette(routes=[Route("/{path:path}", self.handle, methods=METHODS)])
 
+    # --- open connections --------------------------------------------------------------
+    def enter(self, transport):
+        """Counts a connection in, unless its address has too many already."""
+        peer = (transport.get_extra_info("peername") or ("",))[0]
+        if 0 < config.CONNECTIONS_PER_ADDRESS <= self.open[peer] and not trusted(peer):
+            self.problems["flooding"] += 1
+            return False
+        self.open[peer] += 1
+        self.inside[transport] = peer
+        return True
+
+    def leave(self, transport):
+        peer = self.inside.pop(transport, None)
+        if peer is not None:
+            self.open[peer] -= 1
+            if not self.open[peer]:
+                del self.open[peer]
+
     # --- reading the request ---------------------------------------------------------
     async def _read(self, request):
         """Returns the body as far as it is checked, and the rest as a stream when there is more."""
         announced = request.headers.get("content-length", "0")
         if announced.isdigit() and int(announced) > config.MAX_UPLOAD:
             raise TooLarge
-        chunks, size, stream = [], 0, request.stream()
+        chunks, size, stream = [], 0, _in_time(request.stream())
         async for chunk in stream:
             chunks.append(chunk)
             size += len(chunk)
@@ -142,6 +182,8 @@ class Gateway:
         except Exception:  # a defect in the checks must not take the protected site down
             log.exception("A request could not be checked and passed unchecked")
             self.problems["own_errors"] += 1
+            if config.FAIL_CLOSED and not self.policy.observing:
+                raise Unchecked from None
             return {"method": request.method, "path": request.url.path, "query": {}, "authenticated": bool(token), "headers": {}}, [], None, False
 
     # --- deciding --------------------------------------------------------------------
@@ -197,12 +239,15 @@ class Gateway:
         except TooLarge:
             return Response("Request too large", 413)
         except ClientDisconnect:
-            return Response(status_code=400)
+            return Response(status_code=408, headers={"connection": "close"})
         started = time.perf_counter()
         reference, visitor, observing = uuid.uuid4().hex[:12], f"{ip}|{client}", self.policy.observing
         token = session_token(request)
         session = short_hash(token)
-        captured, signals, match, certain = await self._look(request, body, token)
+        try:
+            captured, signals, match, certain = await self._look(request, body, token)
+        except Unchecked:
+            return Response("The protection of this site has a problem. Please try again later.", 503, {"retry-after": "60"})
         if rest is not None and not ("files" in captured or "binary" in captured):
             return Response("Request too large", 413)  # a file may pass half checked, a form or JSON may not
         held = not observing and self.quarantine.holds(ip, client, session)
@@ -319,7 +364,8 @@ class Gateway:
     def _headers(self, request, address, own_site):
         peer_trusted = address != (request.client.host if request.client else "")
         scheme = request.headers.get("x-forwarded-proto") if peer_trusted else None
-        headers = [(name, value) for name, value in request.headers.items() if name not in NOT_PASSED_ON]
+        headers = [(name, address if name in ADDRESSES else value) for name, value in request.headers.items()
+                   if name not in NOT_PASSED_ON and (name not in ONLY_OURS or name in config.PASS_HEADERS)]
         host = request.headers.get("host", "")
         headers += [("x-forwarded-for", address), ("x-forwarded-proto", scheme or request.url.scheme), ("x-forwarded-host", host),
                     ("accept-encoding", "gzip" if "gzip" in request.headers.get("accept-encoding", "") else "identity")]

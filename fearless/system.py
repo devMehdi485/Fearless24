@@ -12,7 +12,7 @@ import uvicorn
 from target_app import seed
 
 from . import bus as event_bus
-from . import config, sandbox, source
+from . import config, door, sandbox, source, websocket
 from .accounts import Accounts
 from .alerts import Alerts
 from .brain import Brain
@@ -190,11 +190,13 @@ async def serve():
     from .console import build
 
     system = await System().start()
+    encrypted = {"ssl_certfile": config.TLS_CERT, "ssl_keyfile": config.TLS_KEY} if config.TLS_CERT and config.TLS_KEY else {}
     servers = [
         # Fearless24 decides itself which proxy to believe, so uvicorn must leave the visitor's address alone.
         uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning", access_log=False, server_header=False, date_header=True,
-                                      proxy_headers=False, timeout_graceful_shutdown=2))
-        for app, host, port in ([(system.gateway.app, config.GATEWAY_HOST, config.GATEWAY_PORT)] if system.live.url else []) + [(build(system), config.CONSOLE_HOST, config.CONSOLE_PORT)]
+                                      proxy_headers=False, timeout_graceful_shutdown=2, timeout_keep_alive=75, http=http, ws=live, **tls))
+        for app, host, port, http, live, tls in ([(system.gateway.app, config.GATEWAY_HOST, config.GATEWAY_PORT, door.protocol(system.gateway), websocket.protocol(system.gateway), encrypted)] if system.live.url else [])
+        + [(build(system), config.CONSOLE_HOST, config.CONSOLE_PORT, "h11", "none", {} if config.CONSOLE_HOST in ("127.0.0.1", "::1", "localhost") else encrypted)]
     ]
     if config.PROTECT_URL or config.DEMO:
         print(f"\n  {config.SITE_NAME}, protected:  http://{config.GATEWAY_HOST}:{config.GATEWAY_PORT}")

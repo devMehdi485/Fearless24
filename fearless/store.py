@@ -10,7 +10,7 @@ from collections import deque
 from pathlib import Path
 
 from . import config
-from .files import write_private
+from .files import Journal, write_private
 
 SHOWN = ("id", "at", "ip", "client", "status", "route", "diverted", "score", "overhead_ms")
 CLOSED = ("patched", "shielded", "contained", "dismissed")
@@ -42,6 +42,7 @@ class Store:
         self._seal_old_entries()
         self.hour = {}  # (hour, attack type) -> [requests, stopped], not written yet
         self.listeners = set()
+        self.journal = Journal(config.EVENT_LOG) if config.EVENT_LOG else None
 
     # --- settings ----------------------------------------------------------------------
     def get(self, name, default=None):
@@ -85,6 +86,8 @@ class Store:
             seal = self._seal(row[0] if row else "", *entry)
             self.db.execute("INSERT INTO audit (at, who, action, detail, seal) VALUES (?, ?, ?, ?, ?)", (*entry, seal))
             self.db.execute("INSERT OR REPLACE INTO settings VALUES ('audit_head', ?)", (json.dumps(self._head(seal)),))
+        if self.journal:
+            self.journal.note("decision", {"who": who, "action": action, "detail": detail, "seal": seal})
 
     def audit_intact(self):
         """Checks the whole chain. Returns (whether it holds, how many entries were checked, when the first wrong one was made)."""
@@ -186,6 +189,8 @@ class Store:
 
     # --- feed ------------------------------------------------------------------------
     def emit(self, kind, data):
+        if self.journal and (kind == "incident" or kind == "traffic" and (data["score"] >= config.REVIEW_AT or data["route"] != "app")):
+            self.journal.note(kind, data)
         for queue in list(self.listeners):
             if queue.full():
                 queue.get_nowait()
@@ -211,3 +216,5 @@ class Store:
     def close(self):
         self.tick()
         self.db.close()
+        if self.journal:
+            self.journal.close()
