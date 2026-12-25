@@ -488,3 +488,86 @@ def test_a_site_address_must_make_sense():
         with pytest.raises(SystemExit):
             RemoteSite(wrong)
     assert RemoteSite("https://origin.example.com").url == "https://origin.example.com"
+
+
+# --- the log of decisions and the second factor --------------------------------------------
+def test_nobody_changes_the_log_of_decisions_unnoticed(tmp_path):
+    def fresh(name):
+        store = Store(tmp_path / name / "fearless.db") if (tmp_path / name).mkdir() is None else None
+        for number in range(5):
+            store.audit("chief", f"approved rule {number}")
+        assert store.audit_intact() == (True, 5, None)
+        return store
+
+    for number, change in enumerate(("UPDATE audit SET who = 'somebody' WHERE rowid = 3", "DELETE FROM audit WHERE rowid = 2", "DELETE FROM audit WHERE rowid = 5",  # the last one too
+                                     "INSERT INTO audit (at, who, action, detail, seal) SELECT at, who, 'nothing', detail, seal FROM audit WHERE rowid = 5", "DELETE FROM audit")):
+        store = fresh(str(number))
+        with store.db:
+            store.db.execute(change)
+        assert store.audit_intact()[0] is False, change
+        store.close()
+
+
+def test_an_older_log_is_sealed_when_it_is_first_opened(tmp_path):
+    import sqlite3
+
+    old = sqlite3.connect(tmp_path / "fearless.db")
+    old.executescript("CREATE TABLE audit (at REAL, who TEXT, action TEXT, detail TEXT); INSERT INTO audit VALUES (1.5, 'a', 'b', 'c'), (2.5, 'd', 'e', 'f');")
+    old.close()
+    store = Store(tmp_path / "fearless.db")
+    store.audit("chief", "one more")
+    assert store.audit_intact() == (True, 3, None) and len(list(store.audit_lines())) == 3
+    store.close()
+    again = Store(tmp_path / "fearless.db")
+    assert again.audit_intact()[0]
+    again.close()
+
+
+def test_one_time_codes_are_the_ones_of_the_standard():
+    secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # the test vectors of RFC 6238
+    assert [accounts_module.one_time_code(secret, seconds // 30) for seconds in (59, 1111111109, 1234567890, 20000000000)] == ["287082", "081804", "005924", "353130"]
+
+
+def test_the_second_factor(store, monkeypatch):
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(accounts_module.time, "time", lambda: now[0])
+    accounts = Accounts(store)
+    accounts.add("chief", "a-long-test-password")
+    before = accounts.sign_in("chief", "192.0.2.1", True)
+    secret = accounts.begin_second("chief")["secret"]
+    code = lambda: accounts_module.one_time_code(secret, int(now[0] // 30))
+    with pytest.raises(AccountError):
+        accounts.confirm_second("chief", "000000")
+    assert accounts.sign_in("chief", "192.0.2.1", True)  # not confirmed, so not asked for yet
+    spare = accounts.confirm_second("chief", code())
+    assert accounts.who(before) is None  # whoever was in without it signs in again
+    assert accounts.sign_in("chief", "192.0.2.1", True) is None and accounts.sign_in("chief", "192.0.2.1", True, code()) is None  # that code was used
+    now[0] += 60
+    cookie = accounts.sign_in("chief", "192.0.2.1", True, code()[:3] + " " + code()[3:])
+    assert accounts.who(cookie) == ("chief", "admin") and accounts.with_second(cookie)
+    assert accounts.sign_in("chief", "192.0.2.1", True, spare[0]) and accounts.sign_in("chief", "192.0.2.1", True, spare[0]) is None  # once
+    assert secret not in "".join(store.audit_lines()) and spare[1] not in json.dumps(store.get("second factor chief"))
+
+
+def test_a_new_password_ends_old_sessions(store):
+    accounts, command_line = Accounts(store), Accounts(store)
+    accounts.add("chief", "a-long-test-password")
+    cookie = accounts.sign_in("chief", "192.0.2.1", True)
+    assert accounts.who(cookie)
+    command_line.add("chief", "another-long-password")
+    assert accounts.who(cookie) is None
+
+
+def test_totals_survive_a_power_cut(tmp_path):
+    store, event = Store(tmp_path / "fearless.db"), {"id": "x", "at": time.time(), "ip": "192.0.2.1", "client": "", "status": 200, "route": "decoy", "diverted": True, "score": 95, "overhead_ms": 1, "memory": None,
+                                                     "signals": [{"attack_type": "sqli", "reason": ""}], "request": {"method": "GET", "path": "/"}}
+    store.add_traffic(event)
+    store.tick()
+    idle = Store(tmp_path / "fearless.db")  # the command line, while the program runs
+    store.add_traffic(event)
+    store.tick()
+    idle.close()
+    store.db.close()  # no orderly end
+    again = Store(tmp_path / "fearless.db")
+    assert again.totals["requests"] == 2 and again.totals["trapped"] == 2
+    again.close()

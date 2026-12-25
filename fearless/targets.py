@@ -132,12 +132,14 @@ class RemoteSite:
     remote, source, version = True, "", 0
 
     def __init__(self, url):
+        self.url = url
+        if not url:  # no site yet, they are added in the console
+            return
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname or parts.path or parts.query:
             raise SystemExit("PROTECT_URL must look like http://127.0.0.1:3000 or https://origin.example.com, without a path")
         if parts.hostname in (HOST, "localhost") and (parts.port or 80) in (GATEWAY_PORT, CONSOLE_PORT):
             raise SystemExit("PROTECT_URL points at Fearless24 itself. It must be the address of the site behind it.")
-        self.url = url
 
     @staticmethod
     def busy():

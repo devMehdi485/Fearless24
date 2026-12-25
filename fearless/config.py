@@ -10,31 +10,44 @@ ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
 
+def _get(name, default=""):
+    """A setting. An empty one, or one of blanks, counts as not set."""
+    return os.environ.get(name, "").strip() or default
+
+
 def _int(name, default):
-    return int(os.environ.get(name) or default)
+    return int(_get(name, default))
 
 
 def _list(name, default=""):
-    return [item.strip() for item in (os.environ.get(name) or default).split(",") if item.strip()]
+    return [item.strip() for item in _get(name, default).split(",") if item.strip()]
 
 
-DATA = Path(os.environ.get("FEARLESS_DATA") or ROOT / "data")
-EXPORTS = Path(os.environ.get("FEARLESS_EXPORTS") or ROOT / "exports")
+DATA = Path(_get("FEARLESS_DATA", ROOT / "data"))
+EXPORTS = Path(_get("FEARLESS_EXPORTS", ROOT / "exports"))
 
 # The site to protect. Empty means the demo shop, which Fearless24 runs itself.
-PROTECT_URL = os.environ.get("PROTECT_URL", "").strip().rstrip("/")
-SITE_NAME = os.environ.get("SITE_NAME", "").strip() or (urlsplit(PROTECT_URL).hostname or "" if PROTECT_URL else "NovaShop")
+PROTECT_URL = _get("PROTECT_URL").rstrip("/")
+SITE_NAME = _get("SITE_NAME") or (urlsplit(PROTECT_URL).hostname or "" if PROTECT_URL else "NovaShop")
 KEEP_HOST = _int("KEEP_HOST", 1)  # pass on the name the visitor typed, as sites with several names expect
 # A new site is only observed at first. Once somebody switches in the console, that choice counts.
-START_MODE = os.environ.get("START_MODE", "").strip().lower() or ("observe" if PROTECT_URL else "protect")
+START_MODE = _get("START_MODE").lower() or ("observe" if PROTECT_URL else "protect")
 
 HOST = "127.0.0.1"
-GATEWAY_HOST = os.environ.get("GATEWAY_HOST") or HOST
+GATEWAY_HOST = _get("GATEWAY_HOST", HOST)
 GATEWAY_PORT = _int("GATEWAY_PORT", 8080)  # what visitors use
-CONSOLE_HOST = os.environ.get("CONSOLE_HOST") or HOST
+CONSOLE_HOST = _get("CONSOLE_HOST", HOST)
 CONSOLE_PORT = _int("CONSOLE_PORT", 9000)  # the SOC dashboard, never routed through the gateway
+TWO_FACTOR = _int("CONSOLE_TWO_FACTOR", 0)  # 1: whoever signs in needs an authenticator app before anything else
 CONSOLE_NAMES = {"127.0.0.1", "localhost", *_list("CONSOLE_NAMES")}  # host names the dashboard answers to
 CONSOLE_HTTPS = _int("CONSOLE_HTTPS", 0)  # 1 when a proxy in front of the dashboard speaks HTTPS
+
+# More sites, added in the console. Each gets a port of its own, from this one on.
+DEMO = _int("DEMO", 1)  # 0: without PROTECT_URL there is no demo shop, only the console and the sites that are added there
+SITES_HOST = _get("SITES_HOST", GATEWAY_HOST)
+SITES_FROM_PORT = _int("SITES_FROM_PORT", 8081)
+SITES_NAME = _get("SITES_NAME", "127.0.0.1")  # under which name the web server in front reaches those ports
+CHILD_KEY = _get("CHILD_KEY")  # set by the fleet for the process of one site. Its console answers to nobody else
 
 # Peers allowed to state the visitor's address in X-Forwarded-For: addresses or networks such as 10.0.0.0/8.
 TRUSTED_PROXIES = [ipaddress.ip_network(item, strict=False) for item in _list("TRUSTED_PROXIES", "127.0.0.1,::1")]
@@ -50,31 +63,31 @@ ODD = {"records": _int("ODD_RECORDS", 20 if PROTECT_URL else 5), "kilobytes": _i
 
 # The agents' models come from A2Agent, OpenRouter or Featherless AI, all OpenAI-compatible. The first of
 # them that has a key is used. Without a key the agents use rules and codemods only.
-A2AGENT_API_KEY = os.environ.get("A2AGENT_API_KEY", "").strip()
-OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
-FEATHERLESS_API_KEY = os.environ.get("FEATHERLESS_API_KEY", "").strip()
+A2AGENT_API_KEY = _get("A2AGENT_API_KEY")
+OPENROUTER_API_KEY = _get("OPENROUTER_API_KEY")
+FEATHERLESS_API_KEY = _get("FEATHERLESS_API_KEY")
 if A2AGENT_API_KEY:
     LLM_PROVIDER, LLM_API_KEY = "A2Agent", A2AGENT_API_KEY
-    LLM_BASE_URL = os.environ.get("A2AGENT_BASE_URL") or "https://api.a2agent.me/v1"
+    LLM_BASE_URL = _get("A2AGENT_BASE_URL", "https://api.a2agent.me/v1")
     LLM_UNITS = _int("A2AGENT_PARALLEL", 8)  # calls at the same time; every model counts as one
     _models = ("deepseek-v4-flash", 1), ("deepseek-v4.1-flash", 1), ("deepseek-v4.1-flash", 1)
 elif FEATHERLESS_API_KEY and not OPENROUTER_API_KEY:
     LLM_PROVIDER, LLM_API_KEY = "Featherless", FEATHERLESS_API_KEY
-    LLM_BASE_URL = os.environ.get("FEATHERLESS_BASE_URL") or "https://api.featherless.ai/v1"
+    LLM_BASE_URL = _get("FEATHERLESS_BASE_URL", "https://api.featherless.ai/v1")
     LLM_UNITS = _int("FEATHERLESS_UNITS", 4)  # concurrent units in the plan; big models cost several
     _models = ("Qwen/Qwen2.5-7B-Instruct", 1), ("deepseek-ai/DeepSeek-R1-0528", 4), ("Qwen/Qwen2.5-Coder-32B-Instruct", 2)
 else:
     LLM_PROVIDER, LLM_API_KEY = "OpenRouter", OPENROUTER_API_KEY
-    LLM_BASE_URL = os.environ.get("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
+    LLM_BASE_URL = _get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
     LLM_UNITS = _int("OPENROUTER_PARALLEL", 8)  # calls at the same time; every model counts as one
     _models = (("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", 1),) * 3  # costs nothing
-SENTINEL_MODEL = os.environ.get("SENTINEL_MODEL") or _models[0][0]
+SENTINEL_MODEL = _get("SENTINEL_MODEL", _models[0][0])
 SENTINEL_UNITS = _int("SENTINEL_UNITS", _models[0][1])
-INVESTIGATOR_MODEL = os.environ.get("INVESTIGATOR_MODEL") or _models[1][0]
+INVESTIGATOR_MODEL = _get("INVESTIGATOR_MODEL", _models[1][0])
 INVESTIGATOR_UNITS = _int("INVESTIGATOR_UNITS", _models[1][1])
-SURGEON_MODEL = os.environ.get("SURGEON_MODEL") or _models[2][0]
+SURGEON_MODEL = _get("SURGEON_MODEL", _models[2][0])
 SURGEON_UNITS = _int("SURGEON_UNITS", _models[2][1])
-DECOY_MODEL = os.environ.get("DECOY_MODEL") or SENTINEL_MODEL
+DECOY_MODEL = _get("DECOY_MODEL", SENTINEL_MODEL)
 SURGEON_THINKS = _int("SURGEON_THINKS", 1)  # small models patch better when they reason first; big ones do not need to
 # OpenRouter allows 20 calls a minute to free models, and 50 a day (1000 once 10 credits were bought).
 LLM_FREE = LLM_PROVIDER == "OpenRouter" and any(name.endswith(":free") for name in (SENTINEL_MODEL, INVESTIGATOR_MODEL, SURGEON_MODEL))
@@ -86,11 +99,11 @@ MODELS_SEE_TRAFFIC = _int("MODELS_SEE_TRAFFIC", 0 if PROTECT_URL else 1)
 LLM_PER_DAY = _int("LLM_PER_DAY", 500 if PROTECT_URL else 0)  # so an attacker cannot run up a bill, 0 means no limit
 
 # Alerts are optional: one web address that receives a short message, without any visitor data.
-ALERT_WEBHOOK = os.environ.get("ALERT_WEBHOOK", "").strip()
-ALERT_SECRET = os.environ.get("ALERT_SECRET", "").strip()  # signs each message, so the receiver can check its origin
+ALERT_WEBHOOK = _get("ALERT_WEBHOOK")
+ALERT_SECRET = _get("ALERT_SECRET")  # signs each message, so the receiver can check its origin
 
-REDIS_URL = os.environ.get("REDIS_URL", "").strip()
-QDRANT_URL = os.environ.get("QDRANT_URL", "").strip()
+REDIS_URL = _get("REDIS_URL")
+QDRANT_URL = _get("QDRANT_URL")
 
 # Risk scores run from 0 to 100.
 REVIEW_AT = 15  # below this the request is clean and no model is called
@@ -103,16 +116,18 @@ WARM_SANDBOXES = _int("WARM_SANDBOXES", 2)  # containers that stand ready, so th
 DRAIN_SECONDS = _int("DRAIN_SECONDS", 60)  # how long an old version may finish its requests after a deployment
 UPKEEP_SECONDS = _int("UPKEEP_SECONDS", 60)
 AUTOPILOT = _int("AUTOPILOT", 0)  # 1: proven patches and rules go live by themselves, until somebody switches in the console
+AUDIT_KEY_FILE = Path(_get("AUDIT_KEY_FILE")) if _get("AUDIT_KEY_FILE") else None  # seals the log of decisions. Best kept away from the database
 RETENTION_DAYS = _int("RETENTION_DAYS", 30)  # closed incidents, statistics and the decoy's log
 
 # The site's code on GitHub: owner/name, and a token that may read it and open pull requests.
-GITHUB_REPO = os.environ.get("GITHUB_REPO", "").strip()
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
-GITHUB_BASE = os.environ.get("GITHUB_BASE") or "main"
-GITHUB_FILE = os.environ.get("GITHUB_FILE") or "target_app/app.py"  # where the demo shop's code is in that repository
-GITHUB_CLIENT_ID = os.environ.get("GITHUB_CLIENT_ID", "").strip()  # of an OAuth app, for signing in without copying a token
-GITHUB_API = os.environ.get("GITHUB_API") or "https://api.github.com"
-GITHUB_WEB = os.environ.get("GITHUB_WEB") or "https://github.com"
+GITHUB_REPO = _get("GITHUB_REPO")
+GITHUB_TOKEN = _get("GITHUB_TOKEN")
+GITHUB_BASE = _get("GITHUB_BASE", "main")
+GITHUB_FILE = _get("GITHUB_FILE", "target_app/app.py")  # where the demo shop's code is in that repository
+GITHUB_TOKEN_FILE = Path(_get("GITHUB_TOKEN_FILE", DATA / "github-token"))  # what was typed into the console, for all sites
+GITHUB_CLIENT_ID = _get("GITHUB_CLIENT_ID")  # of an OAuth app, for signing in without copying a token
+GITHUB_API = _get("GITHUB_API", "https://api.github.com")
+GITHUB_WEB = _get("GITHUB_WEB", "https://github.com")
 AUDIT_MINUTES = _int("AUDIT_MINUTES", 10)  # how often the repository is looked at for new commits
 OPEN_PULL_REQUESTS = _int("OPEN_PULL_REQUESTS", 0)  # 1: a tested fix for a live attack becomes a pull request by itself
 RUN_CODE = _int("RUN_CODE", 1)  # the project may be run in locked containers, to test fixes
@@ -120,4 +135,4 @@ BUILD_CODE = _int("BUILD_CODE", 0)  # its packages may be downloaded for that
 MODELS_SEE_CODE = _int("MODELS_SEE_CODE", 0)  # the models' provider may be shown the few lines that need a fix
 CHECK_PACKAGES = _int("CHECK_PACKAGES", 0)  # names and versions of its packages may be looked up at osv.dev
 
-ADAPTION_API_KEY = os.environ.get("ADAPTION_API_KEY", "").strip()
+ADAPTION_API_KEY = _get("ADAPTION_API_KEY")

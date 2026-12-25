@@ -17,6 +17,7 @@ import httpx
 
 from . import audit, config, workshop
 from .codemods import NoFix
+from .files import write_private
 from .github import GitHub, GitHubError, repository
 from .llm import LLMError
 from .targets import PASSED_ON
@@ -78,17 +79,16 @@ class Guardian:
     def token():
         if config.GITHUB_TOKEN:
             return config.GITHUB_TOKEN
-        path = config.DATA / "github-token"
+        path = config.GITHUB_TOKEN_FILE
         return path.read_text(encoding="utf-8").strip() if path.exists() else ""
 
     @staticmethod
     def keep_token(token):
         """In a file that only the owner of this process may read. It is never shown again."""
-        path = config.DATA / "github-token"
-        path.unlink(missing_ok=True)
         if token:
-            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
-                file.write(token)
+            write_private(config.GITHUB_TOKEN_FILE, token)
+        else:
+            config.GITHUB_TOKEN_FILE.unlink(missing_ok=True)
 
     def github(self):
         return GitHub(self.token(), transport=self.transport)

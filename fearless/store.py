@@ -1,9 +1,16 @@
 """Everything that survives a restart, the live traffic counters, and the feed that keeps the dashboard current."""
 import asyncio
+import hashlib
+import hmac
 import json
+import secrets
 import sqlite3
 import time
 from collections import deque
+from pathlib import Path
+
+from . import config
+from .files import write_private
 
 SHOWN = ("id", "at", "ip", "client", "status", "route", "diverted", "score", "overhead_ms")
 CLOSED = ("patched", "shielded", "contained", "dismissed")
@@ -19,6 +26,7 @@ CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, role TEXT, password TEX
 
 class Store:
     def __init__(self, path):
+        self.path = path
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA journal_mode = WAL")  # a visitor may wait for a write, so writes must be quick
         self.db.execute("PRAGMA synchronous = NORMAL")
@@ -30,7 +38,8 @@ class Store:
         self.traffic = deque(maxlen=200)
         self.history = deque(maxlen=4000)  # full events, for correlation
         self.seconds = deque(maxlen=180)  # [second, served by app, served by decoy]
-        self.totals = {"requests": 0, "trapped": 0, "diverted": 0, "memory_hits": 0, "would_stop": 0}
+        self.totals = {"requests": 0, "trapped": 0, "diverted": 0, "memory_hits": 0, "would_stop": 0, "since": time.time()} | self.get("totals", {})
+        self._seal_old_entries()
         self.hour = {}  # (hour, attack type) -> [requests, stopped], not written yet
         self.listeners = set()
 
@@ -43,13 +52,58 @@ class Store:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (name, json.dumps(value)))
 
+    # Each entry of the log carries a seal over itself and the entry before it, made with a key that is not in the
+    # database. Whoever changes, removes or inserts an entry with a database tool breaks the chain from there on.
+    def _seal(self, previous, at, who, action, detail):
+        return hmac.new(self.key, json.dumps([previous, at, who, action, detail]).encode(), hashlib.sha256).hexdigest()
+
+    def _seal_old_entries(self):
+        path = config.AUDIT_KEY_FILE or Path(self.path).with_name("audit.key")
+        if not path.exists():
+            write_private(path, secrets.token_hex(32))
+        self.key = bytes.fromhex(path.read_text(encoding="utf-8").strip())
+        if "seal" not in {row[1] for row in self.db.execute("PRAGMA table_info(audit)")}:
+            with self.db:
+                self.db.execute("ALTER TABLE audit ADD COLUMN seal TEXT")
+                last = ""
+                for number, *entry in self.db.execute("SELECT rowid, at, who, action, detail FROM audit ORDER BY rowid").fetchall():
+                    last = self._seal(last, *entry)
+                    self.db.execute("UPDATE audit SET seal = ? WHERE rowid = ?", (last, number))
+                self.db.execute("INSERT OR REPLACE INTO settings VALUES ('audit_head', ?)", (json.dumps(self._head(last)),))
+
+    def _head(self, seal):
+        """How many entries there are and what the last one looks like. Without it, cutting off the end would go unnoticed."""
+        count = self.db.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+        return {"count": count, "seal": hmac.new(self.key, f"{count} {seal}".encode(), hashlib.sha256).hexdigest()}
+
     def audit(self, who, action, detail=""):
         """Who decided what. The console can read this list and has no way to change it."""
         with self.db:
-            self.db.execute("INSERT INTO audit VALUES (?, ?, ?, ?)", (time.time(), who, action, detail))
+            self.db.execute("BEGIN IMMEDIATE")  # the command line may write at the same moment
+            row = self.db.execute("SELECT seal FROM audit ORDER BY rowid DESC LIMIT 1").fetchone()
+            entry = (time.time(), who, action, detail)
+            seal = self._seal(row[0] if row else "", *entry)
+            self.db.execute("INSERT INTO audit (at, who, action, detail, seal) VALUES (?, ?, ?, ?, ?)", (*entry, seal))
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES ('audit_head', ?)", (json.dumps(self._head(seal)),))
+
+    def audit_intact(self):
+        """Checks the whole chain. Returns (whether it holds, how many entries were checked, when the first wrong one was made)."""
+        last, count = "", 0
+        for at, who, action, detail, seal in self.db.execute("SELECT at, who, action, detail, seal FROM audit ORDER BY rowid"):
+            last = self._seal(last, at, who, action, detail)
+            if not hmac.compare_digest(last, seal or ""):
+                return False, count, at
+            count += 1
+        head = self.get("audit_head")
+        return head == self._head(last) if head or count else True, count, None
+
+    def audit_lines(self):
+        """The whole log with its seals, for an auditor or another system."""
+        for row in self.db.execute("SELECT at, who, action, detail, seal FROM audit ORDER BY rowid"):
+            yield json.dumps(dict(zip(("at", "who", "action", "detail", "seal"), row)), ensure_ascii=False) + "\n"
 
     def audited(self, limit=100):
-        return [dict(zip(("at", "who", "action", "detail"), row)) for row in self.db.execute("SELECT * FROM audit ORDER BY at DESC LIMIT ?", (limit,))]
+        return [dict(zip(("at", "who", "action", "detail"), row)) for row in self.db.execute("SELECT at, who, action, detail FROM audit ORDER BY rowid DESC LIMIT ?", (limit,))]
 
     # --- upkeep --------------------------------------------------------------------------
     def tick(self):
@@ -59,6 +113,8 @@ class Store:
                 "INSERT INTO hours VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET requests = requests + excluded.requests, stopped = stopped + excluded.stopped",
                 [(*key, *counts) for key, counts in self.hour.items()])
             self.db.execute("DELETE FROM quarantine WHERE until < ?", (time.time(),))
+            if self.hour:  # somebody was counted. The command line, which counts nobody, must not write old numbers back
+                self.db.execute("INSERT OR REPLACE INTO settings VALUES ('totals', ?)", (json.dumps(self.totals),))
         self.hour.clear()
 
     def forget(self, days):
@@ -144,13 +200,13 @@ class Store:
         with self.db:
             for table in ("incidents", "quarantine", "hours"):
                 self.db.execute(f"DELETE FROM {table}")
-            self.db.execute("DELETE FROM settings WHERE name IN ('rules', 'habits', 'last_incident')")
+            self.db.execute("DELETE FROM settings WHERE name IN ('rules', 'habits', 'last_incident', 'totals')")
         self.hour.clear()
         self.incidents.clear()
         self.traffic.clear()
         self.history.clear()
         self.seconds.clear()
-        self.totals = dict.fromkeys(self.totals, 0)
+        self.totals = dict.fromkeys(self.totals, 0) | {"since": time.time()}
 
     def close(self):
         self.tick()

@@ -5,9 +5,11 @@ reachable through the gateway. Actions need a custom header, which a foreign web
 cannot send. With accounts, viewers can look and admins can decide.
 """
 import asyncio
+import hmac
 import json
 import time
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
@@ -15,8 +17,10 @@ from pydantic import BaseModel
 from simulator.attacks import SCENARIOS
 
 from . import config, dataset, reports, sandbox
+from .accounts import AccountError
 from .brain import Conflict
 from .codemods import NoFix
+from .fleet import FleetError, look_at, snippets
 from .github import DeviceSignIn, GitHubError
 
 PAGES = config.ROOT / "dashboard"
@@ -28,6 +32,11 @@ COOKIE = "fearless24_console"
 class SignIn(BaseModel):
     name: str
     password: str
+    code: str = ""
+
+
+class Code(BaseModel):
+    code: str
 
 
 class Visitor(BaseModel):
@@ -48,10 +57,23 @@ class Switch(BaseModel):
     on: bool
 
 
+class Site(BaseModel):
+    url: str
+    name: str = ""
+    domain: str = ""
+    mode: str = "observe"
+    port: int = 0
+    settings: dict = {}
+    repository: str = ""
+    branch: str = ""
+    auto: bool = False
+
+
 def build(system):
     app = FastAPI(title="Fearless24 console", docs_url=None, redoc_url=None, openapi_url=None)
     brain, store, gateway, policy, accounts = system.brain, system.store, system.gateway, system.policy, system.accounts
     remote, running, guardian, device = system.live.remote, {}, system.guardian, DeviceSignIn()
+    fleet = system.fleet
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
@@ -60,11 +82,18 @@ def build(system):
             return JSONResponse({"detail": "Unknown host"}, 403)
         if request.method != "GET" and request.headers.get("x-fearless24") != "console":
             return JSONResponse({"detail": "Missing console header"}, 403)
-        user = accounts.who(request.cookies.get(COOKIE)) if accounts.needed else ("Human", "admin")
+        if config.CHILD_KEY:  # the process of one site: the console in front has checked who is asking
+            if not hmac.compare_digest(request.headers.get("x-fearless24-key", ""), config.CHILD_KEY) and request.url.path != "/healthz":
+                return JSONResponse({"detail": "This console answers to the main one only"}, 403)
+            user = request.headers.get("x-fearless24-user", "Human"), request.headers.get("x-fearless24-role", "viewer")
+        else:
+            user = accounts.who(request.cookies.get(COOKIE)) if accounts.needed else ("Human", "admin")
         if request.url.path not in OPEN:
             if user is None:
                 return JSONResponse({"detail": "Please sign in"}, 401)
-            if request.method != "GET" and user[1] != "admin":
+            if config.TWO_FACTOR and accounts.needed and not accounts.with_second(request.cookies.get(COOKIE)) and not request.url.path.startswith("/api/second-factor"):
+                return JSONResponse({"detail": "Set up your second factor first", "second_factor": "missing"}, 403)
+            if request.method != "GET" and user[1] != "admin" and not request.url.path.startswith("/api/second-factor"):
                 return JSONResponse({"detail": "Your account may look, not decide"}, 403)
         request.state.user = user
         response = await call_next(request)
@@ -90,7 +119,7 @@ def build(system):
                     "models": {"Sentinel": config.SENTINEL_MODEL, "Investigator": config.INVESTIGATOR_MODEL, "Surgeon": config.SURGEON_MODEL}},
             "github": bool((config.GITHUB_REPO or guardian.connection) and guardian.token()), "autopilot": policy.autopilot, "adaption": bool(config.ADAPTION_API_KEY) and not remote,
             "gateway_port": config.GATEWAY_PORT, "mode": policy.mode, "problems": gateway.problems,
-            "site": {"name": config.SITE_NAME, "remote": remote, "url": config.PROTECT_URL, "up": gateway.site_up},
+            "site": {"name": config.SITE_NAME, "remote": remote, "url": config.PROTECT_URL, "up": gateway.site_up}, "empty": remote and not config.PROTECT_URL,
             "alerts": {"on": bool(system.alerts.url), "last_error": system.alerts.last_error},
         }
 
@@ -101,7 +130,8 @@ def build(system):
     @app.get("/api/session")
     async def session(request: Request):
         user = request.state.user
-        return {"needed": accounts.needed, "name": user[0] if user else "", "role": user[1] if user else ""}
+        return {"needed": accounts.needed, "name": user[0] if user else "", "role": user[1] if user else "", "second_factor": bool(user) and accounts.has_second(user[0]),
+                "second_factor_missing": bool(user and config.TWO_FACTOR and accounts.needed and not accounts.has_second(user[0]))}
 
     @app.post("/api/session")
     async def sign_in(request: Request, given: SignIn):
@@ -109,9 +139,11 @@ def build(system):
         if accounts.too_many(given.name, address):
             raise HTTPException(429, "Too many attempts. Please wait a minute.")
         right = await asyncio.to_thread(accounts.fits, given.password, accounts.stored(given.name))
-        cookie = accounts.sign_in(given.name, address, right)
+        if right and not given.code and accounts.has_second(given.name):
+            return JSONResponse({"detail": "Type the code of your authenticator app", "code_needed": True}, 401)
+        cookie = accounts.sign_in(given.name, address, right, given.code)
         if cookie is None:
-            raise HTTPException(401, "The name or the password is wrong")
+            raise HTTPException(401, "The code is wrong or was used already" if right else "The name or the password is wrong")
         reply = JSONResponse({"status": "signed in"})
         reply.set_cookie(COOKIE, cookie, httponly=True, samesite="strict", secure=bool(config.CONSOLE_HTTPS))
         return reply
@@ -123,9 +155,35 @@ def build(system):
         reply.delete_cookie(COOKIE)
         return reply
 
+    @app.post("/api/second-factor/{step}")
+    async def second_factor(request: Request, step: str, given: Code | None = None):
+        name = request.state.user[0]
+        if not accounts.needed:
+            raise HTTPException(409, "There are no accounts yet. Create one first: python run.py add-user NAME")
+        try:
+            if step == "begin":
+                return accounts.begin_second(name)
+            if step == "confirm" and given:
+                if accounts.too_many(name, "second factor"):
+                    raise HTTPException(429, "Too many attempts. Please wait a minute.")
+                try:
+                    return {"spare": accounts.confirm_second(name, given.code)}
+                except AccountError:
+                    accounts.failed["name " + name].append(time.monotonic())
+                    raise
+            if step == "end" and given:
+                if accounts.too_many(name, "second factor") or not accounts.second_fits(name, given.code):
+                    accounts.failed["name " + name].append(time.monotonic())
+                    raise AccountError("This code is not right")
+                accounts.end_second(name, name)
+                return {"status": "removed"}
+        except AccountError as error:
+            raise HTTPException(409, str(error))
+        raise HTTPException(404, "No such step")
+
     @app.get("/api/state")
     async def state():
-        return {"status": status(), "rules": policy.rules, "code": guardian.public(), "incidents": [store.public(item) for item in store.incidents.values()],
+        return {"status": status(), "rules": policy.rules, "code": guardian.public(), "sites": fleet.public() if fleet else [], "incidents": [store.public(item) for item in store.incidents.values()],
                 "traffic": list(store.traffic)[:80], "honeypot": list(system.honeypot.log)[:80]}
 
     @app.get("/api/stream")
@@ -197,6 +255,75 @@ def build(system):
         except ValueError as error:
             raise HTTPException(404, str(error))
         return {"mode": policy.mode}
+
+    # --- several sites -------------------------------------------------------------------
+    @app.get("/api/brief")
+    async def brief():
+        """The few numbers of one site for the list of all sites."""
+        open_ones = [item for item in store.incidents.values() if item["status"] in ("patch_ready", "needs_attention", "watching", "investigating", "patching")]
+        return {"mode": policy.mode, "autopilot": policy.autopilot, "health": brain.health()["score"], "threat": brain.health()["threat"], "site_up": gateway.site_up, "requests": store.totals["requests"],
+                "stopped": store.totals["trapped"], "would_stop": store.totals["would_stop"], "overhead_ms": gateway.median_overhead(), "decisions": sum(item["status"] == "patch_ready" for item in open_ones), "open": len(open_ones),
+                "repository": (guardian.connection or {}).get("name", ""), "findings": sum(item["id"] not in guardian.ignored for item in guardian.result["findings"]),
+                "pull_requests": sum(item["status"] == "proposed" for item in guardian.fixes.values())}
+
+    if fleet:
+        async def of_fleet(work):
+            try:
+                return await work
+            except KeyError:
+                raise HTTPException(404, "No such site")
+            except FleetError as error:
+                raise HTTPException(409, str(error))
+
+        @app.get("/api/sites")
+        async def sites():
+            return {"sites": fleet.public(), "main": {**await brief(), "name": config.SITE_NAME, "empty": status()["empty"], "url": config.PROTECT_URL, "port": config.GATEWAY_PORT}}
+
+        @app.post("/api/sites/check")
+        async def check_site(given: Site):
+            return await of_fleet(look_at(given.url, given.domain))
+
+        @app.post("/api/sites")
+        async def add_site(request: Request, given: Site):
+            """The whole set-up in one step: the gate in front of the site, and its repository."""
+            who = request.state.user
+            child = await of_fleet(fleet.add(given.name, given.url, given.domain, given.mode, given.port, given.settings, who[0]))
+            answer = {**child.public(), "problem": ""}
+            if given.repository:
+                reply = await fleet.http.post(f"http://127.0.0.1:{child.console}/api/code/connect", headers=child.headers(who), json={"repository": given.repository, "branch": given.branch, "auto": given.auto})
+                if reply.status_code != 200:  # the site is protected all the same
+                    answer["problem"] = f"The site is protected, but its repository was not connected: {reply.json().get('detail')}"
+            return answer
+
+        @app.get("/api/sites/{site_id}/guide")
+        async def guide(site_id: str):
+            if site_id not in fleet.children:
+                raise HTTPException(404, "No such site")
+            return snippets(fleet.children[site_id].site)
+
+        @app.delete("/api/sites/{site_id}")
+        async def remove_site(request: Request, site_id: str):
+            await of_fleet(fleet.remove(site_id, request.state.user[0]))
+            return {"sites": fleet.public()}
+
+        @app.api_route("/api/sites/{site_id}/{path:path}", methods=["GET", "POST", "DELETE"])
+        async def other_site(request: Request, site_id: str, path: str):
+            reply = await of_fleet(fleet.pass_on(site_id, request, path, request.state.user))
+            cookie = request.cookies.get(COOKIE)
+
+            async def body():
+                try:
+                    async for piece in reply.aiter_raw():
+                        if path == "stream" and accounts.needed and not accounts.who(cookie):
+                            return
+                        yield piece
+                except httpx.HTTPError:
+                    pass  # the site's process ended or was restarted. The browser connects again by itself
+                finally:
+                    await reply.aclose()
+
+            kept = {name: value for name, value in reply.headers.items() if name in ("content-type", "content-disposition")}
+            return StreamingResponse(body(), reply.status_code, headers=kept)
 
     @app.post("/api/autopilot")
     async def steer(request: Request, given: Switch):
@@ -355,7 +482,12 @@ def build(system):
 
     @app.get("/api/audit")
     async def audit():
-        return {"audit": store.audited(), "accounts": accounts.list()}
+        whole, count, broken_at = store.audit_intact()
+        return {"audit": store.audited(), "accounts": accounts.list(), "intact": whole, "entries": count, "broken_at": broken_at}
+
+    @app.get("/api/audit/export")
+    async def audit_export():
+        return PlainTextResponse("".join(store.audit_lines()), media_type="application/x-ndjson", headers={"content-disposition": "attachment; filename=decisions.jsonl"})
 
     @app.get("/api/summary")
     async def summary(days: int = 30):

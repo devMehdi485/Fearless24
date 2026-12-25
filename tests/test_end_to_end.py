@@ -19,14 +19,19 @@ HEADERS = {"x-fearless24": "console"}
 
 
 class Running:
-    def __init__(self, folder, gateway=GATEWAY, console=CONSOLE, **settings):
-        env = {**os.environ, "GATEWAY_PORT": str(gateway), "CONSOLE_PORT": str(console), "FEARLESS_DATA": str(folder / "data"),
-               "FEARLESS_EXPORTS": str(folder / "exports"), "PYTHONIOENCODING": "utf-8"}
+    python, root, windows = staticmethod(lambda: sys.executable), staticmethod(lambda: ROOT), staticmethod(lambda: os.name == "nt")
+
+    @staticmethod
+    def environment(folder, **settings):
+        env = {**os.environ, "FEARLESS_DATA": str(folder / "data"), "FEARLESS_EXPORTS": str(folder / "exports"), "PYTHONIOENCODING": "utf-8"}
         # A space counts as set, so a developer's own .env cannot leak keys or services into the test.
         env.update(dict.fromkeys(("A2AGENT_API_KEY", "OPENROUTER_API_KEY", "FEATHERLESS_API_KEY", "REDIS_URL", "QDRANT_URL", "GITHUB_TOKEN", "GITHUB_REPO", "ADAPTION_API_KEY"), " "))
         if os.environ.get("TEST_WITH_SERVICES"):  # the same story over Redis Streams and a Qdrant server
             env.update(REDIS_URL="redis://127.0.0.1:6379/9", QDRANT_URL="http://127.0.0.1:6333")
-        env.update(settings)
+        return {**env, **settings}
+
+    def __init__(self, folder, gateway=GATEWAY, console=CONSOLE, **settings):
+        env = self.environment(folder, GATEWAY_PORT=str(gateway), CONSOLE_PORT=str(console), **settings)
         self.folder = folder
         self.output = (folder / "output.txt").open("w", encoding="utf-8")
         self.process = subprocess.Popen([sys.executable, "run.py"], cwd=ROOT, env=env, stdout=self.output, stderr=subprocess.STDOUT)
@@ -48,6 +53,15 @@ class Running:
                 assert self.process.poll() is None, (self.folder / "output.txt").read_text(encoding="utf-8")
             time.sleep(0.4)
         pytest.fail(f"Timed out waiting for {what}: " + json.dumps([(i["id"], i["title"], i["status"], i["timeline"][-1]) for i in self.state()["incidents"]], indent=1))
+
+    @staticmethod
+    def kill_child(port):
+        """Ends whatever listens on a port, the hard way."""
+        for line in subprocess.run(["netstat", "-ano" if os.name == "nt" else "-tlnp"], capture_output=True, text=True).stdout.splitlines():
+            parts = line.split()
+            if f"127.0.0.1:{port}" in parts[:4] and ("LISTENING" in parts or "LISTEN" in parts):
+                os.kill(int(parts[-1].split("/")[0]), 9 if os.name != "nt" else 15)
+                return
 
     def settled(self, seconds=90):
         return self.until(lambda s: not any(i["status"] in ("patching", "investigating") for i in s["incidents"]), seconds, "the agents")

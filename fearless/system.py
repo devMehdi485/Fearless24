@@ -4,6 +4,7 @@ import hashlib
 import logging
 import shutil
 import sys
+import threading
 import time
 
 import uvicorn
@@ -15,6 +16,7 @@ from . import config, sandbox, source
 from .accounts import Accounts
 from .alerts import Alerts
 from .brain import Brain
+from .fleet import Fleet, wait_for_end
 from .gateway import Gateway
 from .guardian import Guardian
 from .honeypot import Honeypot
@@ -45,10 +47,10 @@ class System:
         self.accounts = Accounts(self.store)
         if config.CONSOLE_HOST not in ("127.0.0.1", "::1", "localhost") and not self.accounts.needed:
             raise SystemExit("The console would be open to the network. Create an account first: python run.py add-user NAME")
-        if config.GATEWAY_HOST not in ("127.0.0.1", "::1", "localhost") and not config.PROTECT_URL:
-            raise SystemExit("The demo shop is vulnerable on purpose, so it stays on this computer. Set PROTECT_URL to protect a real site.")
+        if config.GATEWAY_HOST not in ("127.0.0.1", "::1", "localhost") and not config.PROTECT_URL and config.DEMO:
+            raise SystemExit("The demo shop is vulnerable on purpose, so it stays on this computer. Set PROTECT_URL to protect a real site, or DEMO=0 to add sites in the console.")
         self.live_db, original = config.DATA / "live.db", ""
-        if config.PROTECT_URL:
+        if config.PROTECT_URL or not config.DEMO:
             self.live = RemoteSite(config.PROTECT_URL)
         else:
             await sandbox.sweep()
@@ -64,9 +66,10 @@ class System:
         self.brain = Brain(self.live, self.gateway, self.memory, self.store, self.llm, self.policy)
         self.brain.news = self.alerts.incident
         local = None if self.live.remote else lambda: {config.GITHUB_FILE: self.live.source}
+        self.fleet = None if config.CHILD_KEY else Fleet(self.store)  # the process of one site looks after no others
         self.guardian = self.brain.guardian = Guardian(self.store, self.llm, self.alerts, self.store.history, local)
         self.background = [asyncio.create_task(item) for item in (
-            self.bus.consume(self._consume), self._watch_sandbox(), self.honeypot.invent_people(), self.alerts.run(), self._upkeep(), self.guardian.run())]
+            self.bus.consume(self._consume), self._watch_sandbox(), self.honeypot.invent_people(), self.alerts.run(), self._upkeep(), self.guardian.run(), *([self.fleet.run()] if self.fleet else []))]
         self.brain.resume()
         return self
 
@@ -128,6 +131,7 @@ class System:
     async def _watch_sandbox(self):
         if self.live.remote:
             self.sandbox_state = {"ready": False, "detail": "Not needed, rules are tested on recorded requests"}
+            await sandbox.sweep()  # a workshop that was cut short
             return
         while True:
             try:
@@ -166,6 +170,8 @@ class System:
         for task in self.background:
             task.cancel()
         await asyncio.gather(*self.background, return_exceptions=True)
+        if self.fleet:
+            await self.fleet.close()
         await self.brain.close()
         await self.guardian.close()
         await self.bus.close()
@@ -188,15 +194,21 @@ async def serve():
         # Fearless24 decides itself which proxy to believe, so uvicorn must leave the visitor's address alone.
         uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning", access_log=False, server_header=False, date_header=True,
                                       proxy_headers=False, timeout_graceful_shutdown=2))
-        for app, host, port in ((system.gateway.app, config.GATEWAY_HOST, config.GATEWAY_PORT), (build(system), config.CONSOLE_HOST, config.CONSOLE_PORT))
+        for app, host, port in ([(system.gateway.app, config.GATEWAY_HOST, config.GATEWAY_PORT)] if system.live.url else []) + [(build(system), config.CONSOLE_HOST, config.CONSOLE_PORT)]
     ]
-    print(f"\n  {config.SITE_NAME}, protected:  http://{config.GATEWAY_HOST}:{config.GATEWAY_PORT}\n  SOC dashboard:       http://{config.CONSOLE_HOST}:{config.CONSOLE_PORT}\n")
-    if system.live.remote:
+    if config.PROTECT_URL or config.DEMO:
+        print(f"\n  {config.SITE_NAME}, protected:  http://{config.GATEWAY_HOST}:{config.GATEWAY_PORT}")
+    print(f"  SOC dashboard:       http://{config.CONSOLE_HOST}:{config.CONSOLE_PORT}\n")
+    if config.PROTECT_URL:
         print(f"  Real site:        {config.PROTECT_URL}\n  Mode:             {system.policy.mode}")
     print("  Agents:           " + (f"models on {config.LLM_PROVIDER}" if system.llm.enabled else "rules only (no model key in .env)" if system.llm.allowed
                                     else "rules only (MODELS_SEE_TRAFFIC is not set)"))
     print(f"  Event bus:        {system.bus.name}\n  Immune memory:    {system.memory.name}\n\n  Ctrl+C stops everything.\n", flush=True)
     tasks = [asyncio.create_task(server.serve()) for server in servers]
+    if config.CHILD_KEY:
+        ended, loop = asyncio.Event(), asyncio.get_running_loop()
+        threading.Thread(target=lambda: (wait_for_end(), loop.call_soon_threadsafe(ended.set)), daemon=True).start()
+        tasks.append(asyncio.create_task(ended.wait()))
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
