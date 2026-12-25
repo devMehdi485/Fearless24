@@ -117,12 +117,14 @@ So about one in four basic tests is not stopped by the checks alone. Many of the
 | Before `fearless/writer.py` | 45 | 21.8 s |
 | With it | 1,372 | 0.06 s |
 
-**Three hours.** The Docker image with 96,403 honest requests and 10,542 attacks, the process of the site killed five times. This was the version before `fearless/writer.py`:
+**Three hours.** The Docker image with 97,281 honest requests and 10,741 attacks, the process of the site killed five times:
 
-- No attack got through. Two honest requests failed: they were being answered at the moment of a kill.
-- After each kill, visitors waited two to three seconds.
-- In 11 of the 180 minutes somebody waited longer than four seconds for the disk of the laptop, 20.7 seconds at worst. That is what the table above corrects.
-- Memory grew from 127 to 139 MB in the first quarter of an hour, then to about 150 MB. Threads and open files did not grow.
+- No attack got through. Two honest requests failed, in two of the minutes with a kill: the connection broke while they were being answered.
+- After a kill, somebody waited two to four seconds. In the other 175 minutes nobody waited longer than 0.22 seconds.
+- The disk of the laptop hung for 160 seconds in total, 32 of them within one minute. The slowest visitor of that minute waited 0.08 seconds.
+- Memory grew from 128 to 141 MB in the first quarter of an hour, and to 155 MB by the end. It was still growing slowly, although each kill gives the site a fresh process, so a longer run has to show where it stops. Threads and open files did not grow.
+
+The same run before `fearless/writer.py` had 11 minutes in which somebody waited longer than four seconds for the disk, 20.7 seconds at worst.
 
 ## Tests
 

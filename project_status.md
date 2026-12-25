@@ -96,16 +96,18 @@ While six hostile requests of 1 MB were being checked, other visitors waited 41 
 
 ## Live results
 
-Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt to fool the AI, and six honest shoppers at the same time.
+Each run is the **Full demo**: attacks on every hole of the shop (seven at first, twelve now), a scan, an attempt to fool the AI, and six honest shoppers at the same time.
 
 | Models | Holes patched by the AI | Honest visitors in the decoy | Duration | Price (estimate) |
 |---|---|---|---|---|
 | DeepSeek V4 Flash and V4.1 Flash on A2Agent, 4 runs | 7 of 7 each time | 0 | 102, 144, 151 and 193 s | under $0.03 a run |
+| The same with twelve holes, 1 run, stopped by its spending limit | 12 of 12 written and verified, 10 of them live | 0 | 80 s until all were ready | $0.02 |
 | NVIDIA Nemotron 3 Nano on OpenRouter, free, 1 run | 6 of 7, the last one by the rule-based fix | 6, before the guard below existed | 161 s | $0 |
 
 - **The guard.** The free model took honest shoppers for attackers. Since then an accusation that comes from the AI alone moves nobody, unless the sandbox proves real damage. This was tested with a fake model that accuses everybody, but not yet live with Nemotron.
-- **The latest run** was on 25 December 2026, after the changes for real sites: 47 model calls, 41,761 tokens, 144 seconds. The code it put live was checked again in the sandbox afterwards, and all seven holes stay closed.
-- **What it showed.** The AI wrote that attackers had probably received real data, although the decoy had answered them with invented data. It is now told who answered each request. This is tested without a model and not yet seen live.
+- **The latest run** was on 25 December 2026 with the final code and the twelve holes the shop has now. All fixes were ready 80 seconds after the first attack: 12 of 12 written by the AI and verified in the sandbox, 11 of them at the first attempt.
+- **It was stopped by its own spending limit** of $0.02, after 46 calls and 65,526 tokens, when two fixes were live. The program was then started again from the saved data without any model. Eight more fixes of the AI went live as they were. The last two, for guessed and stolen passwords, had to be written again because the sign-in had just been changed, and the rules did that. All twelve attacks were then replayed against the resulting code in the sandbox: every hole is closed. A run from start to end with the models alone is still to be done for twelve holes.
+- **What an earlier run showed.** The AI wrote that attackers had probably received real data, although the decoy had answered them with invented data. It is now told who answered each request, and in the latest run its reports say so correctly.
 
 ## Tests
 
@@ -130,7 +132,7 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 - **Know which model runs.** The first key set in `.env` decides: A2Agent, then OpenRouter, then Featherless AI. The dashboard shows the provider, and the pitch should name the same one.
 - **Mind the free limit.** Nemotron on OpenRouter is free for 50 calls a day, and one demo takes about 33.
 - **Redis may refuse to start on Windows.** Windows sometimes reserves port 6379, and then `docker compose up -d` fails with "ports are not available". This happened on 24 December; the Redis and Qdrant tests passed on other ports. The demo does not need these services, and a restart usually changes the reserved ports.
-- **Without any key the demo still works.** Rules and rule-based fixes close all seven holes.
+- **Without any key the demo still works.** Rules and rule-based fixes close all twelve holes.
 
 ## Known limits
 
