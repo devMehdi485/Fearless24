@@ -1,6 +1,6 @@
 # Project status
 
-Last updated: 24 December 2026. Setup, design and demo script are in the [README](README.md).
+Last updated: 25 December 2026. Setup, design and demo script are in the [README](README.md).
 
 **Fearless24 works from end to end.** It detects an attack, moves the attacker to a decoy, proves the hole in a sandbox, writes and tests a patch, and puts it live once a human approves. In the three latest live demos the AI patched all seven holes of the demo shop, and no honest visitor was sent to the decoy.
 
@@ -17,7 +17,7 @@ Last updated: 24 December 2026. Setup, design and demo script are in the [README
 | Reports, patch files and training data as files | Done, tested |
 | Redis Streams and Qdrant server | Done, tested; the live demos used the built-in versions |
 | Pull requests on GitHub | Written, never tried on a real repository |
-| Upload to Adaption | Done, tested with the official SDK against a stand-in server; not yet tried with a real account |
+| Upload to Adaption | Done. On 25 December 2026 a real account received 30 examples from a live demo, and Adaption read all 30 |
 
 ## Live results
 
@@ -47,7 +47,7 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 ## Still open
 
 1. Try one pull request on a real test repository, or leave this button out of the demo.
-2. Upload once to a real Adaption account, then let Adaption improve the examples and use the result.
+2. Let Adaption improve the uploaded examples and use the result. This costs Adaption credits; the SDK can estimate them first.
 3. Run the full demo once more on the final version, then record it.
 4. Prepare the submission text and the public video (3 minutes at most).
 5. Submit on Devpost before 27 December 2026, 12:00 PM Eastern Time.
