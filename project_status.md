@@ -4,7 +4,7 @@ Last updated: 25 December 2026. Setup, design and demo script are in the [README
 
 **The goal:** a commercial platform that protects websites continuously with the help of AI. The hackathon is one stop on the way.
 
-**Where it stands:** Fearless24 protects any website that runs behind it, not only its demo shop. This was tested against a second local site that shares nothing with the demo. It has not yet protected a real site with real visitors.
+**Where it stands:** Fearless24 protects any website that runs behind it, not only its demo shop. This was tested against a second local site that shares nothing with the demo. It has not yet protected a real site with real visitors, and nobody else has tested it. The next step is a trial in observe mode on a real site, not a bank: see [Still open](#still-open).
 
 ## What is done
 
@@ -20,11 +20,12 @@ Last updated: 25 December 2026. Setup, design and demo script are in the [README
 | Several sites in one console, live connections (WebSockets), HTTPS, second factor, sealed log | Done, tested |
 | Reading a site's repository, tracing attacks to their line, proving fixes in containers | Done, tested for Python and PHP |
 | Docker image for a server, behind Caddy or nginx, or as a systemd service | Done, tested with the real programs in containers. Never on a rented server |
+| Backup while it runs, and restore into an empty folder | Done, tested: the program was killed and came back from the copy with its account, rules, learned attacks and sealed log |
 | Sentinel, Investigator and Surgeon agents | Done, tested, run live |
 | Decoy shop with files written by the AI and bait passwords | Done, tested, run live |
 | Docker sandbox that judges every patch | Done, tested, run live |
 | Human approval and deployment without downtime | Done, tested, run live |
-| SOC dashboard and attack simulator (10 scenarios) | Done, run live |
+| SOC dashboard and attack simulator (15 scenarios) | Done, run live |
 | Reports, patch files and training data as files | Done, tested |
 | Redis Streams and Qdrant server | Done, tested; the live demos used the built-in versions |
 | Pull requests on GitHub | Done, tested with a stand-in, never tried on a real repository |
@@ -94,6 +95,14 @@ Fearless24 adds **2.2 ms** to a request. The first run of this test reached only
 
 While six hostile requests of 1 MB were being checked, other visitors waited 41 ms in the median and 164 ms at worst. Checking one request with the headers and cookies of a real browser takes about 0.7 ms. It was 0.2 ms before the detection was rebuilt.
 
+## Three hours without a pause
+
+On 25 December 2026 the Docker image ran for three hours with 97,281 honest requests and 10,741 attacks from our own collection, and the process of the site was killed five times.
+
+- **No attack got through.** Two honest requests failed, in two of the minutes with a kill.
+- **Waiting.** After a kill somebody waited up to 4.3 seconds. In all other minutes nobody waited longer than 0.22 seconds, although the disk hung for 160 seconds in total.
+- **Memory** grew from 128 to 155 MB and had not settled at the end. A longer run has to show where it stops.
+
 ## Live results
 
 Each run is the **Full demo**: attacks on every hole of the shop (seven at first, twelve now), a scan, an attempt to fool the AI, and six honest shoppers at the same time.
@@ -117,13 +126,22 @@ Each run is the **Full demo**: attacks on every hole of the shop (seven at first
 
 ## Still open
 
-**For the product:** see [Before it stands in front of a bank](docs/engineering-audit.md#before-it-stands-in-front-of-a-bank). Also billing, terms, a data processing agreement and a decision about where visitors' data may be processed.
+**For the product**
+
+1. A few weeks in observe mode in front of a real site, with its owner's consent, and every false alarm counted.
+2. A penetration test by somebody independent.
+3. A rented server with a public domain.
+4. A first real pull request.
+5. A run of a night or longer, for the memory.
+6. Node.js fixes that are run, not only checked as text. Python and PHP were run.
+
+The [engineering audit](docs/engineering-audit.md#before-it-stands-in-front-of-a-bank) says what a bank needs beyond that. Also open: billing, terms, a data processing agreement and a decision about where visitors' data may be processed.
 
 **For the hackathon**
 
 1. Try one pull request on a real test repository, or leave this button out of the demo.
 2. Let Adaption improve the uploaded examples and use the result. This costs Adaption credits; the SDK can estimate them first.
-3. Record the full demo, and check in that run that the AI's summaries no longer speak of a real leak.
+3. Record the full demo. The AI's summaries no longer speak of a real leak, as the latest run showed.
 4. Prepare the submission text and the public video (3 minutes at most).
 5. Submit on Devpost before 27 December 2026, 12:00 PM Eastern Time.
 
