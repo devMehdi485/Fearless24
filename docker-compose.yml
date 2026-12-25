@@ -1,6 +1,28 @@
 # Optional services. Fearless24 also runs without them, see .env.example.
+#   docker compose up -d redis qdrant          event stream and memory for a Fearless24 that runs on this computer
+#   docker compose up -d --build fearless24    Fearless24 itself, in front of the site in PROTECT_URL
 name: fearless24
 services:
+  fearless24:
+    profiles: ["protect"]
+    build: .
+    env_file: .env
+    environment:  # inside a container 127.0.0.1 is the container, so the built-in queue and memory are used
+      REDIS_URL: ""
+      QDRANT_URL: ""
+      GATEWAY_HOST: 0.0.0.0
+      CONSOLE_HOST: 0.0.0.0
+      FEARLESS_DATA: /data
+      FEARLESS_EXPORTS: /data/exports
+    ports: ["8080:8080", "127.0.0.1:9000:9000"]
+    extra_hosts: ["host.docker.internal:host-gateway"]  # a site that runs on this computer: http://host.docker.internal:3000
+    volumes: ["fearless24:/data"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    restart: unless-stopped
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
@@ -13,5 +35,6 @@ services:
     volumes: ["qdrant:/qdrant/storage"]
     mem_limit: 512m
 volumes:
+  fearless24:
   redis:
   qdrant:

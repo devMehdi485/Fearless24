@@ -1,0 +1,9 @@
+*
+!run.py
+!requirements.txt
+!fearless
+!dashboard
+!sandbox
+!simulator
+!target_app
+**/__pycache__

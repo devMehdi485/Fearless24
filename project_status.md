@@ -2,13 +2,22 @@
 
 Last updated: 25 December 2026. Setup, design and demo script are in the [README](README.md).
 
-**Fearless24 works from end to end.** It detects an attack, moves the attacker to a decoy, proves the hole in a sandbox, writes and tests a patch, and puts it live once a human approves. In the three latest live demos the AI patched all seven holes of the demo shop, and no honest visitor was sent to the decoy.
+**The goal:** a commercial platform that protects websites continuously with the help of AI. The hackathon is one stop on the way.
+
+**Where it stands:** Fearless24 protects any website that runs behind it, not only its demo shop. This was tested against a second local site that shares nothing with the demo. It has not yet protected a real site with real visitors.
 
 ## What is done
 
 | Part | State |
 |---|---|
-| Gateway and fast detection (signatures, behaviour, immune memory) | Done, tested |
+| Gateway in front of any site: sessions, uploads, downloads, live streams | Done, tested on a second local site |
+| Fast detection (signatures, behaviour, immune memory) | Done, tested |
+| Observe and protect mode, rules in front of the site, exceptions, habits | Done, tested on a second local site |
+| Accounts with two roles, audit list, block page with reference, summary report | Done, tested |
+| Alerts by webhook | Done, tested with a stand-in; never sent to Slack or Discord |
+| Deleting old data, hiding passwords, no personal data for models | Done, tested |
+| Daily limit for model calls | Done, tested |
+| Docker image for a server | Written, never built |
 | Sentinel, Investigator and Surgeon agents | Done, tested, run live |
 | Decoy shop with files written by the AI and bait passwords | Done, tested, run live |
 | Docker sandbox that judges every patch | Done, tested, run live |
@@ -18,6 +27,28 @@ Last updated: 25 December 2026. Setup, design and demo script are in the [README
 | Redis Streams and Qdrant server | Done, tested; the live demos used the built-in versions |
 | Pull requests on GitHub | Written, never tried on a real repository |
 | Upload to Adaption | Done. On 25 December 2026 a real account received 30 examples from a live demo, and Adaption read all 30 |
+
+## What was wrong and is fixed
+
+The review for real sites found defects that the demo never showed:
+
+- **Good customers taken for thieves.** A signed-in customer who looked at five products in a minute was treated like somebody reading other people's orders. Pages that strangers can read no longer count.
+- **Mixed-up visitors.** The gateway remembered session cookies, so one visitor could end up signed in as another.
+- **Stored passwords.** Passwords in forms, in nested JSON or with an apostrophe were kept in the logs.
+- **One request could stall everybody.** A 40 KB request took six seconds to check. Now 1 MB is checked beside the other visitors.
+- **Ways around the checks.** Padding of 8,000 letters, very deep JSON and very long comments hid an attack.
+- **Many missed and many false alarms.** Of 33 difficult attacks 21 were stopped, and 12 of 49 difficult honest texts were stopped too. Now all 57 attacks and none of the 77 honest texts in `tests/texts.py` are. The texts were chosen by us and used for tuning, so real traffic will be worse than that. Of 4,255 paragraphs of technical documentation, which were not written for this test, one is stopped by mistake.
+
+## Speed
+
+Measured on the development laptop, with its processor slowed down by Windows, in front of the second local site:
+
+| | Without Fearless24 | With it |
+|---|---|---|
+| One request at a time, median | 1.4 ms | 3.1 ms |
+| 20 at once, requests per second | 352 | 261 |
+
+While six hostile requests of 1 MB were being checked, other visitors waited 32 ms in the median and 310 ms at worst.
 
 ## Live results
 
@@ -33,22 +64,36 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 ## Tests
 
-138 automated tests, all passing on 24 December 2026.
+205 automated tests, all passing on 25 December 2026. None of them needs a key, a model or the internet.
 
 | File | Tests | What it checks |
 |---|---|---|
-| `test_detect.py` | 51 | Attacks are caught, honest text is not |
+| `test_detect.py` | 68 | Attacks are caught, honest text is not, no text keeps the checks busy |
 | `test_agents.py` | 46 | Agents, model client, code policy, failures of the provider |
-| `test_end_to_end.py` | 20 | The real program is attacked, patched and checked again, without a model |
+| `test_platform.py` | 31 | Privacy, rules, limits, accounts, alerts, upkeep |
+| `test_end_to_end.py` | 20 | The demo shop is attacked, patched and checked again, without a model |
+| `test_real_site.py` | 19 | The first days of a customer, in front of a second and completely different local site |
 | `test_sandbox.py` | 15 | Good patches pass, bad ones are refused |
 | `test_services.py` | 4 | Redis and Qdrant servers |
 | `test_paranoid_model.py` | 2 | A model that accuses everybody harms no honest visitor |
 
 ## Still open
 
+**For the product**
+
+1. Protect one real site with its owner's consent, in observe mode for a week, and count the false alarms.
+2. Build the Docker image and start it on a server behind HTTPS.
+3. Several sites and several customers in one installation, with separate data and billing.
+4. More than one gateway at the same time, so that an update or a crash does not interrupt a site. Until then, the site is as available as this one process.
+5. WebSockets.
+6. An outside security review before anybody pays for it.
+7. Terms, a data processing agreement and a decision about where visitors' data may be processed.
+
+**For the hackathon**
+
 1. Try one pull request on a real test repository, or leave this button out of the demo.
 2. Let Adaption improve the uploaded examples and use the result. This costs Adaption credits; the SDK can estimate them first.
-3. Run the full demo once more on the final version, then record it.
+3. Run the full demo once more with the AI on the final version, then record it.
 4. Prepare the submission text and the public video (3 minutes at most).
 5. Submit on Devpost before 27 December 2026, 12:00 PM Eastern Time.
 
