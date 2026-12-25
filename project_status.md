@@ -109,7 +109,7 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 ## Tests
 
-533 automated tests, see the [engineering audit](docs/engineering-audit.md#tests). It also holds the stress run with 14 kinds of attack at once, and what was not proven.
+536 automated tests, see the [engineering audit](docs/engineering-audit.md#tests). It also holds the stress run with 14 kinds of attack at once, and what was not proven.
 
 ## Still open
 

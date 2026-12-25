@@ -114,6 +114,21 @@ The site must accept connections from Fearless24 only. If its old address still 
 - **It is one process for each site.** When it ends, it starts again by itself. On Linux its port stays open meanwhile, so visitors wait two to five seconds and get their page. If it is not back after 30 seconds, they get an error. A request that is being answered at that moment is lost, and so are live connections. Two processes do not share what they know, so a second one is a cold spare, not a partner.
 - **When all of Fearless24 restarts,** for an update, Caddy holds visitors back for up to 30 seconds. nginx cannot do that, and answers 502 for some seconds.
 - **To go around it in an emergency,** point the web server at the site directly. Keep that configuration ready.
-- **Back up** the data folder. It holds the rules, the accounts, the log of decisions and the GitHub token, so treat the copy like a password.
+- **Back up** every day, while it runs. Do not copy the data folder by hand: a database can be caught in the middle of a change.
+
+  ```bash
+  sudo -u fearless24 .venv/bin/python run.py backup /opt/fearless24/$(date +%F).tar.gz                        # next to Docker
+  (umask 077; docker compose exec -T fearless24 python run.py backup - > fearless24-$(date +%F).tar.gz)      # inside Docker
+  ```
+
+  The copy holds the rules, the accounts, the log of decisions with its key, and the GitHub token, so treat it like a password and keep it on another machine. It does not hold `.env`, nor a key that `AUDIT_KEY_FILE` puts elsewhere.
+- **To come back from a copy,** set up Fearless24 as above without starting it, with an empty data folder, and bring back `.env`. Then:
+
+  ```bash
+  sudo -u fearless24 .venv/bin/python run.py restore COPY.tar.gz                   # next to Docker
+  docker compose run --rm -T fearless24 python run.py restore - < COPY.tar.gz      # inside Docker
+  ```
+
+  It says whether the log of decisions is intact. Try this once before you need it.
 - **Leave room on the disk.** When it is full or hangs, the site stays protected and nobody waits. What happens is written down once the disk answers again, and the console says so. Whatever is not written by then is lost if the program ends.
 - **Watch** `/healthz` on the console's port.

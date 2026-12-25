@@ -4,6 +4,8 @@ python run.py                      protects the site from .env, or the demo shop
 python run.py add-user NAME        creates an account, or gives it a new password. --viewer: may look, not decide
 python run.py remove-user NAME
 python run.py users
+python run.py backup FILE          saves everything it knows, while it runs. "-" writes to the standard output
+python run.py restore FILE         puts that into an empty data folder, before the first start
 """
 import argparse
 import asyncio
@@ -42,16 +44,37 @@ def accounts(command, name, viewer):
         store.close()
 
 
+def copies(command, file):
+    from fearless import config
+    from fearless.backup import BackupError, restore, save
+    from fearless.store import Store
+
+    try:
+        if command == "backup":
+            print(f"Saved {save(config.DATA, file)} files. Treat this copy like a password.", file=sys.stderr)
+            if config.AUDIT_KEY_FILE:
+                print(f"The key that seals the decisions lies elsewhere and is not in it: {config.AUDIT_KEY_FILE}", file=sys.stderr)
+            return
+        count, store = restore(file, config.DATA), Store(config.DATA / "fearless.db")
+        whole, entries, _ = store.audit_intact()
+        store.close()
+        print(f"Restored {count} files to {config.DATA}. The log of decisions holds {entries} entries and is {'intact' if whole else 'NOT intact'}.", file=sys.stderr)
+    except (BackupError, OSError) as error:
+        raise SystemExit(str(error))
+
+
 if __name__ == "__main__":
     os.umask(0o077)  # what is written here holds visitors' requests, so no other account of this server may read it
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", nargs="?", choices=("add-user", "remove-user", "users"))
+    parser.add_argument("command", nargs="?", choices=("add-user", "remove-user", "users", "backup", "restore"))
     parser.add_argument("name", nargs="?")
     parser.add_argument("--viewer", action="store_true")
     options = parser.parse_args()
-    if options.command in ("add-user", "remove-user") and not options.name:
+    if options.command and options.command != "users" and not options.name:
         parser.error("a name is missing")
-    if options.command:
+    if options.command in ("backup", "restore"):
+        copies(options.command, options.name)
+    elif options.command:
         accounts(options.command, options.name, options.viewer)
     else:
         from fearless.system import serve
