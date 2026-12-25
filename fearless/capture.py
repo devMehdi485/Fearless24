@@ -16,6 +16,12 @@ STORED_HEADERS = ("user-agent", "referer", "content-type")
 SECRET_WORDS = {"password", "passwd", "pass", "passphrase", "passcode", "pwd", "secret", "token", "otp", "cvv", "cvc", "iban", "ssn",
                 "pin", "apikey", "credential", "credentials", "authorization", "jwt", "session", "sessionid"}
 SESSION_COOKIE = re.compile(r"sess|^sid$|[._-]sid$|auth|token|jwt|remember", re.I)
+# What browsers and proxies negotiate among themselves, and what only the site itself may read.
+NOT_CHECKED = {"host", "connection", "content-length", "content-type", "cookie", "authorization", "accept", "accept-encoding", "accept-language", "accept-charset", "te", "upgrade",
+               "transfer-encoding", "cache-control", "pragma", "keep-alive", "proxy-authorization", "proxy-connection", "dnt", "priority"}
+# "<?=" alone turns up in large photos by chance, so readable text has to follow.
+PROGRAM_CODE = re.compile(rb"<\?php\b|<\?=[ -~]{12}|<jsp:|<%@\s*page\b", re.I)
+JAVA_OBJECT = b"\xac\xed\x00\x05"
 NO_SESSION = re.compile(r"csrf|xsrf", re.I)
 IDENTIFIER = re.compile(r"\d+|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{16,}|(?=[^/]*\d)[\w-]{20,}", re.I)
 
@@ -95,16 +101,20 @@ def _multipart(body, boundary):
     """The fields of a form with files. Of a file only its name, type and size are kept."""
     fields, files = [], []
     for part in body.split(b"--" + boundary.encode())[1:]:
-        head, gap, content = part.partition(b"\r\n\r\n")
-        disposition = head.decode("utf-8", errors="replace")
-        name = re.search(r'\bname="([^"]*)"', disposition)
-        if not gap or not name:
+        if part.strip() in (b"", b"--"):
             continue
-        filename = re.search(r'\bfilename\*?="?([^"\r\n;]*)', disposition)
-        content = content.removesuffix(b"\r\n")
+        head, gap, content = (re.split(rb"(\r?\n\r?\n)", part, maxsplit=1) + [b"", b""])[:3]
+        disposition = head.decode("utf-8", errors="replace")
+        name = re.search(r'\bname="?([^";\r\n]*)', disposition)
+        if not gap or not name:  # the site may understand what we do not, so it is checked as it is
+            fields.append(("", part.decode("utf-8", errors="replace")))
+            continue
+        filename = re.search(r'\bfilename\*?=(?:"([^"\r\n]*)|([^\r\n;]*))', disposition)
+        content = content.removesuffix(b"\n").removesuffix(b"\r")
         if filename:
             kind = re.search(r"content-type:\s*([^\r\n]+)", disposition, re.I)
-            files.append({"field": name[1], "name": filename[1], "type": kind[1] if kind else "", "size": len(content)})
+            files.append({"field": name[1], "name": filename[1] or filename[2] or "", "type": kind[1] if kind else "", "size": len(content),
+                          **({"code": True} if PROGRAM_CODE.search(content) else {})})
         else:
             fields.append((name[1], content.decode("utf-8", errors="replace")))
     return fields, files
@@ -121,6 +131,8 @@ def _nested(node, most=64):
 
 
 def _read_body(body, content_type):
+    if body.startswith(JAVA_OBJECT):
+        return {"text": "aced0005"}
     boundary = re.search(r'multipart/form-data.*boundary="?([^";\s]+)', content_type, re.I | re.S)
     if boundary:
         fields, files = _multipart(body, boundary[1])
@@ -143,10 +155,26 @@ def _read_body(body, content_type):
     return {"text": text}
 
 
+def _text(value):
+    """Headers arrive as single bytes. Most of what is not plain English in them is UTF-8."""
+    try:
+        return value if value.isascii() else value.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return value
+
+
+def _cookies(header):
+    pairs = (part.partition("=") for part in _text(header).split(";"))
+    return _pairs((name.strip(), value.strip().strip('"')) for name, _, value in pairs if name.strip())
+
+
 def capture(request, body, token):
+    """Cookies and rare headers ("others") are only for the checks. redact() takes them out again."""
     captured = {
         "method": request.method, "path": request.url.path, "query": _pairs(request.query_params.multi_items()), "authenticated": bool(token),
-        "headers": {name: value[:500] for name, value in request.headers.items() if name in STORED_HEADERS or "${" in value},
+        "headers": {name: value[:500] for name, value in request.headers.items() if name in STORED_HEADERS},
+        "cookies": _cookies(request.headers.get("cookie", "")),
+        "others": {name: _text(value) for name, value in request.headers.items() if name not in STORED_HEADERS and (name not in NOT_CHECKED or "${" in value)},
     }
     if body:
         captured |= _read_body(body, request.headers.get("content-type", ""))
@@ -196,11 +224,16 @@ def redact(captured, signals):
             return evidence.get(name) or f"{value[:1000]} [{len(value)} characters]"
         return clean(value, name) if isinstance(value, (dict, list)) else value
 
-    stored = {**captured, **{part: clean(captured[part]) for part in ("query", "form", "json") if isinstance(captured.get(part), (dict, list))}}
+    stored = {**{key: value for key, value in captured.items() if key not in ("cookies", "others")}, **{part: clean(captured[part]) for part in ("query", "form", "json") if isinstance(captured.get(part), (dict, list))}}
     stored["headers"] = {name: value.split("?")[0] if name == "referer" else value for name, value in captured["headers"].items()}
     if "text" in captured:  # nobody can tell what is secret in it, so it is only kept as evidence
         suspicious = any(signal.where == "text" for signal in signals)
         stored["text"] = captured["text"][:KEPT_TEXT] if suspicious else f"[{len(captured['text'])} characters]"
-    kept = [Signal(signal.attack_type, signal.score, signal.reason, signal.where, signal.name, mask(signal.value))
-            if signal.name not in proof and any(is_secret(part) for part in signal.name.split(".")) else signal for signal in signals]
+
+    def private(signal):
+        if signal.where == "cookie" or signal.where == "header" and signal.name not in STORED_HEADERS:
+            return signal.score < config.TRAP_AT
+        return signal.name not in proof and any(is_secret(part) for part in signal.name.split("."))
+
+    kept = [Signal(signal.attack_type, signal.score, signal.reason, signal.where, signal.name, mask(signal.value)) if private(signal) else signal for signal in signals]
     return stored, kept

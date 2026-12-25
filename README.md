@@ -79,7 +79,7 @@ All settings are explained in `.env.example`.
 ### What happens to your visitors' data
 
 - It stays on the machine that runs Fearless24. No model sees a request of a real site unless you set `MODELS_SEE_TRAFFIC=1`. Even then, e-mail addresses, long numbers, passwords and the visitors' addresses are taken out first.
-- Passwords, tokens and card numbers are never stored, except when the field itself carries an attack. Of a request without an attack only the last few thousand are remembered, in memory.
+- Passwords, tokens and card numbers are never stored, except when the field itself carries an attack. Cookies and rare headers are checked but not stored. Of an attack in one of them, only the attack is kept. Of a request without an attack only the last few thousand are remembered, in memory.
 - Closed incidents, statistics and logs are deleted after 30 days (`RETENTION_DAYS`).
 - Uploading training data and running the attack simulation are locked for a real site.
 
@@ -139,7 +139,7 @@ visitor ──> Gateway ──────────────> real shop
 - **It is one layer, not a replacement for secure code.** Signatures and rules stop known kinds of attacks. A flaw in the logic of a site, such as a wrong price, looks like normal use.
 - **One Fearless24 protects one site**, in one process. For several sites, run several.
 - **WebSockets are not supported.** Let the proxy in front send them straight to the site.
-- **It misses many attacks.** It stopped 10% of 2,082 basic tests of the OWASP Core Rule Set, which also hold many fragments. Use it beside an established web application firewall, not in place of one. The figures are in [project_status.md](project_status.md#detection-measured-with-attacks-we-did-not-choose).
+- **It misses many attacks.** It stopped 73% of 973 basic tests of the OWASP Core Rule Set that were kept unseen while its rules were written, and 62% without the many similar tests for Java. Use it beside an established web application firewall, not in place of one. The figures are in [project_status.md](project_status.md#detection-measured-with-attacks-we-did-not-choose).
 - **It does not stop floods from many addresses.** That takes a network provider.
 - **The checks of a very long request run beside the others, not for free.** While requests of 1 MB are checked, other visitors wait a little longer.
 - **Detection of data theft and IDOR needs evidence.** The first few records an attacker reads are real. The pages after that are not.
@@ -152,7 +152,7 @@ visitor ──> Gateway ──────────────> real shop
 
 | Path | Content |
 |---|---|
-| `fearless/gateway.py`, `capture.py`, `detect.py` | Fast path |
+| `fearless/gateway.py`, `capture.py`, `detect.py`, `signatures.py` | Fast path. `signatures.py` lists what attacks look like |
 | `fearless/policy.py` | Observe and protect mode, rules, exceptions, habits of a site |
 | `fearless/accounts.py`, `alerts.py`, `store.py` | Who may decide, messages, what is kept and for how long |
 | `fearless/agents.py`, `brain.py`, `llm.py` | Agents and their coordination |

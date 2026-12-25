@@ -7,12 +7,13 @@ import time
 
 import httpx
 import pytest
+from starlette.requests import Request as WebRequest
 
 from fearless import accounts as accounts_module
 from fearless import config
 from fearless.accounts import AccountError, Accounts
 from fearless.alerts import Alerts
-from fearless.capture import _read_body, is_secret, redact, route_shape, tracked_address, unknown_proxy, visitor_address
+from fearless.capture import _read_body, capture, is_secret, redact, route_shape, tracked_address, unknown_proxy, visitor_address
 from fearless.detect import Behaviour, inspect, refused, sign_in
 from fearless.gateway import Gateway
 from fearless.llm import LLMError, ModelClient, quote_untrusted
@@ -45,6 +46,19 @@ def test_a_password_with_a_quote_is_hidden_and_an_attack_in_it_is_not():
     assert "$ne" in kept({"$ne": None})
 
 
+def test_cookies_are_checked_but_never_kept():
+    def kept(cookie):
+        request = WebRequest({"type": "http", "method": "GET", "path": "/", "query_string": b"", "headers": [(b"host", b"shop.example"), (b"cookie", cookie), (b"x-api-token", b"it's t0ken-9")]})
+        captured = capture(request, b"", "")
+        stored, signals = redact(captured, inspect(captured))
+        return json.dumps(stored) + json.dumps([signal.as_dict() for signal in signals])
+
+    assert "s3cret" not in kept(b"session=s3cret-77; theme=dark") and "t0ken" not in kept(b"session=s3cret-77")
+    assert "s3cret" not in kept(b"session=\"s3cret\" #new; theme=dark")  # only a hint, so it is masked
+    attacked = kept("session=s3cret-77; lang=fr' union select 1,2 from users--".encode())
+    assert "union select" in attacked and "s3cret" not in attacked
+
+
 def test_the_body_is_recognised_by_its_content():
     attack = b'{"q": "\' OR 1=1--"}'
     for claimed in ("application/json", "image/png", "text/plain", ""):
@@ -58,6 +72,10 @@ def test_the_body_is_recognised_by_its_content():
     kinds = {signal.attack_type for signal in inspect({"method": "POST", "path": "/", "headers": {}, **read})}
     assert {"xss", "path_traversal"} <= kinds
     assert _read_body(bytes(range(256)), "image/png") == {"binary": 256}
+    for inside, found in ((b"<?php system($_GET[1]); ?>", True), (b"<?= system($_GET[1]) ?>", True), (b"\x00<?=\x91\xffabc\x00", False)):  # the last one is chance
+        photo = b'--b\r\nContent-Disposition: form-data; name="f"; filename="cat.jpg"\r\n\r\n\xff\xd8' + inside + b"\xff\xd9\r\n--b--\r\n"
+        read = _read_body(photo, "multipart/form-data; boundary=b")
+        assert any(signal.score >= config.TRAP_AT for signal in inspect({"method": "POST", "path": "/", "headers": {}, **read})) == found
 
 
 def test_deep_or_broken_json_hides_nothing():

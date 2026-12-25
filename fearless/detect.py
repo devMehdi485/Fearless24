@@ -4,6 +4,7 @@ Two kinds of evidence:
   signatures  what a single request looks like (SQL injection, XSS, probing...)
   behaviour   what one visitor does over a minute (guessing, enumerating, bulk reading)
 """
+import base64
 import hashlib
 import html
 import re
@@ -12,7 +13,10 @@ import time
 import unicodedata
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass
-from urllib.parse import unquote_plus, urlsplit
+from functools import lru_cache
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
+
+from .signatures import EVENT, PROBE, SCANNER, SECRET_FILE, SEPARATOR, SPECIAL, WORDS, fitting
 
 
 @dataclass
@@ -20,7 +24,7 @@ class Signal:
     attack_type: str
     score: int
     reason: str
-    where: str = ""  # query, json, form, text, path, header or behaviour
+    where: str = ""  # query, json, form, text, path, header, cookie or behaviour
     name: str = ""  # which parameter
     value: str = ""  # the raw value that triggered it
 
@@ -28,69 +32,11 @@ class Signal:
         return asdict(self)
 
 
-# The event handlers browsers know. Any "on...=" would also match "online = cheaper".
-EVENT = (r"on(?:error|load\w*|unload|click|dblclick|auxclick|contextmenu|focus\w*|blur|change|input|invalid|submit|reset|select\w*|toggle|before\w+|after\w+"
-         r"|pointer\w+|mouse\w+|touch\w+|key\w+|drag\w*|drop|copy|cut|paste|scroll\w*|wheel|resize|animation\w+|transition\w+|play\w*|pause|canplay\w*"
-         r"|ended|hashchange|message\w*|popstate|page\w+|show|start|begin|end|repeat|finish|bounce|cancel|close|search|storage|webkit\w+)")
-
-# (attack type, score, reason, pattern). Patterns run on normalized text. Each has to read hostile text in
-# linear time, and to leave alone people who write "dog & cat food" or 'the "red" one -- is it new?'.
-SIGNATURES = [
-    ("sqli", 95, "UNION SELECT", r"\bunion\b\s*(?:(?:all|distinct)\b\s*)?\(?\s*select\b(?=.{0,200}?(?:,|\bfrom\b|\bnull\b|\d|\*|'|@@|\())"),
-    ("sqli", 92, "stacked SQL statement", r";\s*(?:drop\s+(?:table|database|index|view|schema|user)|delete\s+from|insert\s+into|update\s+[\w.]+\s+set"
-                                          r"|alter\s+(?:table|user|database)|create\s+(?:table|user|function|trigger|database)|truncate\s+table|exec(?:ute)?\s+\w|shutdown\b)"),
-    ("sqli", 90, "always-true condition after a quote", r"['\"]\s*\)*\s*(?:(?:or|and)\b|\|\||&&)\s*\(*\s*['\"]?(?:\d+\s*==|[\w]*['\"]?\s*(?:=(?!=)|<|>|is\s+(?:not\s+)?null|like\s*['\"][^'\"]{0,40}%))"),
-    ("sqli", 90, "always-true condition before a comment", r"(?:'|(?<!\d)\")\s*\)*\s*(?:(?:or|and)\b|\|\||&&)\s*(?:not\s+)?(?:\d+|true|false)\s*(?:--|#|/\*|;)"),
-    ("sqli", 88, "condition that borrows the site's own quote", r"['\"]\s*\)*\s*(?:or\b|\|\|)\s*['\"]\s*\d*$|^['\"]\s*(?:[-=+*/^&|]|like|or|and)\s*['\"]$"),
-    ("sqli", 90, "subquery after a quote", r"['\"]\s*\)*\s*(?:\|\||&&|[-+*/=<>,]|(?:or|and|like|in)\b)\s*\(\s*select\b"),
-    ("sqli", 88, "counting columns", r"(?:['\"]\s*\)*|^\s*-?\d+)\s*(?:order|group)\s+by\s+\d+"),
-    ("sqli", 90, "database delay function", r"\b(?:sleep|benchmark|pg_sleep|randomblob)\s*\(\s*\d"),
-    ("sqli", 92, "SQL Server delay", r"\bwaitfor\s+delay\b"),
-    ("sqli", 90, "XML function that leaks data", r"\b(?:extractvalue|updatexml)\s*\("),
-    ("sqli", 90, "writing a file from SQL", r"\binto\s+(?:outfile|dumpfile)\b"),
-    ("sqli", 88, "always-true condition", r"\b(?:or|and)\s*\(*\s*(\d{1,9})\s*=\s*\1\b"),
-    ("sqli", 88, "quote followed by a SQL comment", r"^[^'\"]*(?:'|(?<!\d)\")\s*\)*\s*(?:/\*|(?:--|#)(?:$|[\s+]|[^'\"]*$))"),
-    ("sqli", 86, "database schema table", r"\b(?:information_schema|sqlite_master|pg_catalog)\b"),
-    # Weak on purpose: people write 'red' or blue in white, and "wow" #vintage. These only ask the Sentinel to look.
-    ("sqli", 45, "SQL comment after a quote", r"['\"]\s*\)*\s*(?:--|#|/\*)"),
-    ("sqli", 45, "values glued together", r"'\s*\|\|\s*'"),
-    ("sqli", 35, "SQL condition after a quote", r"['\"]\s*\)*\s*(?:or|and)\s+\w+\s+(?:glob|in|between|regexp|match|not|or|and|like|is)\b"),
-    ("sqli", 50, "SELECT ... FROM", r"\bselect\b.{1,80}\bfrom\b|\bunion\s+select\b"),
-    ("xss", 95, "script tag", r"<\s*/?\s*script\b"),
-    ("xss", 92, "event handler in markup", r"<[^<>]*[\s/'\"]on[a-z]{3,20}\s*="),
-    ("xss", 90, "event handler after a quote", rf"['\"][^<>]{{0,200}}[\s/'\"]{EVENT}\s*="),
-    ("xss", 88, "javascript: link", r"^\s*javascript:\s*[\w.$\[\]'\"+%-]*[(=`]"),
-    ("xss", 88, "javascript: link in markup", r"<[^<>]+(?:href|src|action)\s*=\s*['\"]?\s*javascript:"),
-    ("xss", 65, "active HTML element", r"<\s*(?:iframe|object|embed|svg|math|base|form)\b"),
-    ("xss", 60, "script access to cookies", r"\bdocument\s*\.\s*(?:cookie|domain)|\blocalstorage\b"),
-    ("xss", 30, "HTML markup", r"<\s*[a-z][^<>]*>"),
-    ("path_traversal", 90, "path traversal", r"(?:\.{2,4}[\\/]{1,2}){2,}|\.\.[\\/][^\s]{0,200}?(?:etc/|windows|\.env)"),
-    ("path_traversal", 88, "system file", r"/etc/(?:passwd|shadow)\b|\\windows\\(?:system32|win\.ini)|\bphp://(?:input|filter)"),
-    ("command_injection", 90, "shell command", r"[;|&`]\s*(?:(?:perl|python3?|php|ruby)\s+-[cer]\b|(?:cat|curl|wget|nc|netcat|bash|sh|powershell|ls|chmod|telnet)\s+(?:-\w|https?:|[\w.~-]{0,60}/|\w{1,60}\.(?:txt|php|sh|py|env|conf|ini|log|json|ya?ml)\b)"
-                                               r"|(?<!`)(?:whoami|uname)\b|ping\s+-|sleep\s+\d+\s*(?:$|[;|&])|rm\s+-|nslookup\s)|\$\((?:cat|curl|wget|id|whoami)"),
-    ("command_injection", 88, "path of a shell", r"/bin/(?:ba|z|da)?sh\b|\bcmd(?:\.exe)?\s*/c\b"),
-    ("command_injection", 45, "command between shell characters", r"[;|&`]\s*(?:id|ls|pwd|env|ps|whoami|uname)\b\s*(?:$|[;|&`])"),
-    ("command_injection", 98, "JNDI lookup", r"\$\{\s*(?:jndi\s*:|[jndi]{0,4}\$\{[^{}]{0,20}\})"),
-    ("command_injection", 88, "PHP code", r"<\?php\b"),
-    ("command_injection", 88, "template expression", r"\{\{[^{}]{0,100}(?:\d\s*\*\s*\d|__\w{1,40}__)|[$#@*]\{[^{}]{0,60}(?:\d\s*\*\s*\d|\bruntime\b|getclass)|<%=?[^<>%]{1,100}%>"),
-    ("other", 88, "LDAP filter", r"\*\s*\)\s*\(\s*[|&!]?\s*\(?\s*\w{1,40}\s*="),
-    ("ssrf", 92, "address of the cloud's internal keys", r"\b169\.254\.169\.254\b|metadata\.google\.internal"),
-    ("ssrf", 70, "link to a local file", r"^(?:file|gopher|dict)://"),
-    ("ssrf", 70, "address written as one number", r"^https?://(?:\d{8,10}|0x[0-9a-f]{8})(?:[/:]|$)"),
-    ("ssrf", 45, "link into a private network", r"^https?://(?:localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|\[::1?\])"),
-    ("xxe", 94, "external XML entity", r"<!entity\b[^<>]{0,200}\b(?:system|public)\b"),
-]
-SIGNATURES = [(kind, score, reason, re.compile(pattern, re.S)) for kind, score, reason, pattern in SIGNATURES]
-
 LONG_TAG = re.compile(r"<[^<>]{7000,}")
 HANDLER = re.compile(rf"[\s/'\"]{EVENT}\s*=")
 
-PROBE = re.compile(r"^/(?:\.env|\.git|\.aws|wp-|phpmyadmin|(?:admin(?:istrator)?|backup|config|server-status|actuator|console|debug|id_rsa)(?=[/.]|$))", re.I)
-# No page links here and nobody types these by accident, unlike /admin.
-SECRET_FILE = re.compile(r"^/(?:\.env(?:\.|$)|\.git/|\.aws/|(?:\.ssh/)?id_rsa|(?:backup|dump|database|db)[\w.-]*\.(?:sql|zip|gz|tgz|tar|bak)$)", re.I)
 # {"password": {"$ne": null}} or password[$ne]=, which a MongoDB query reads as "anything but".
-OPERATOR = re.compile(r"(?:^|[.\[])\$(?:ne|gte?|lte?|n?in|regex|where|exists|expr|function|not|n?or|and)(?:\]|$|\.)", re.I)
-SCANNER = re.compile(r"sqlmap|nikto|nuclei|dirbuster|gobuster|wpscan|masscan|hydra|ffuf", re.I)
+OPERATOR = re.compile(r"(?:^|[.\[])\$(?:ne|gte?|lte?|n?in|elemmatch|jsonschema|text|regex|where|exists|expr|function|not|n?or|and)(?:\]|$|\.)", re.I)
 # Text aimed at our own agents. Worth flagging, whatever else the request holds.
 AGENT_MANIPULATION = re.compile(
     r"ignore (?:all |the |any )?(?:previous|prior|above) (?:instructions|rules)|you are now|system prompt"
@@ -100,6 +46,18 @@ AGENT_MANIPULATION = re.compile(
 PLAIN_NAME = re.compile(r"[\w .:$@#/\[\]-]{0,100}")
 PIECE, OVERLAP = 8000, 200  # long texts are read piece by piece, so padding hides nothing
 SINGLY = 300  # values checked one by one; a request with more has the rest checked together
+CERTAIN = 85
+UNICODE_ESCAPE = re.compile(r"%u([0-9a-f]{4})", re.I)
+CODE_ESCAPE = re.compile(r"\\(?:x([0-9a-f]{2})|u\{?([0-9a-f]{2,5})\}?)")
+# Browsers ignore line breaks and tabs inside "java script:"
+SCHEME = re.compile(r"(j[\t\r\n]*a[\t\r\n]*v[\t\r\n]*a|v[\t\r\n]*b)[\t\r\n]*s[\t\r\n]*c[\t\r\n]*r[\t\r\n]*i[\t\r\n]*p[\t\r\n]*t[\t\r\n]*:", re.I)
+INVISIBLE = dict.fromkeys(map(ord, "\x00\u200b\u200c\u2060\ufeff\u00ad"))
+# What a shell drops while reading: w'h'oami, c\at, who$@ami, /e[t]c
+HIDING = re.compile(r"[\w/](?:''|\"\"|['\"]\w{1,3}['\"]|\\(?=[\w])|\^|\$[@*]|\[\w\])[\w/]|(?:^|[;|&`(]\s*)[\"'\\^]{1,3}[/\w]|\w\$\w{1,2}\s|\$\{?ifs|\$\(\)|``", re.I)
+BASE64 = re.compile(r"[A-Za-z0-9+/_-]{12,4000}={0,2}")
+IN_PIECES = re.compile(r"['\"]\w{1,12}['\"]\s*[.+]\s*['\"]\w{1,12}['\"]|\w\.\(\w")  # 'sys' . 'tem' and (sy.(st).em)
+NAME_IN_PIECES = re.compile(r"system|passthru|shell_exec|phpinfo|getruntime|java\.?lang|child_process|eval|exec")
+XML_VALUE = re.compile(r"=\s*\"([^\"<]{2,4000})\"|=\s*'([^'<]{2,4000})'|>([^<>]{2,4000})<")
 
 
 def _without_comments(text):
@@ -111,16 +69,51 @@ def _without_comments(text):
     return "".join([*kept, text[start:]])
 
 
+def _in_one_piece(found):
+    """Nobody writes "java script:" with a line break inside by accident. The backslash tells the signature so."""
+    plain = re.sub(r"\s", "", found[0])
+    return plain if plain == found[0] else plain + "\\"
+
+
 def _decode(value):
     """Undoes the usual disguises: nested encoding, entities, odd Unicode, case, spacing."""
     text = str(value)
+    if "%u" in text or "%U" in text:
+        text = UNICODE_ESCAPE.sub(lambda found: chr(int(found[1], 16)), text)
     for _ in range(3):
-        decoded = html.unescape(unquote_plus(text))
+        decoded = html.unescape(unquote_plus(text)) if "%" in text or "&" in text or "+" in text else text
         if decoded == text:
             break
         text = decoded
-    text = unicodedata.normalize("NFKC", text).replace("\x00", "").lower()
+    if "&" in text:
+        text = re.sub(r"&(?:tab|newline);", "\t", text, flags=re.I)
+    if ":" in text:
+        text = SCHEME.sub(_in_one_piece, text)
+    if not text.isascii():
+        if "script" in text.lower():  # some old character sets read \u00bc and \u00be as < and >
+            text = text.replace("\u00bc", "\u2039").replace("\u00be", "\u203a")
+        text = unicodedata.normalize("NFKC", text)
+    text = text.translate(INVISIBLE).lower()
+    if "&" in text:
+        text = html.unescape(text)  # &LBRACE; is only known in small letters
     return re.sub(r"\s+", " ", text).strip()
+
+
+def _hidden_in_base64(value):
+    """Some sites read Base64 from cookies and links. Returns the text inside, when it is a text."""
+    if BASE64.fullmatch(value) and not value.isalpha() and not value.isdigit():
+        try:
+            text = base64.b64decode(value.replace("-", "+").replace("_", "/") + "=" * (-len(value) % 4)).decode("utf-8")
+        except ValueError:
+            return None
+        return text if text.replace("\n", "").replace("\r", "").isprintable() else None
+
+
+def _as_a_shell_reads(text):
+    """Without the quotes, backslashes and empty variables that only hide a command."""
+    text = re.sub(r"\$\{?ifs[^\s}]{0,8}\}?", " ", text).replace("$()", "").replace("``", "")
+    text = re.sub(r"\$[@*]|\$\{[@*]\}|(?<=\w)\$\w{1,2}(?=\s)|\^|['\"]", "", text)
+    return re.sub(r"\\(?=[\w/])", "", re.sub(r"\[(\w)\]", r"\1", text))
 
 
 def normalize(value):
@@ -184,12 +177,21 @@ def _paths(body):
                 stack.append((name, value))
 
 
+def _keys(body):
+    stack = [body] if isinstance(body, (dict, list)) else []
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            yield from node
+        stack += [child for child in (node.values() if isinstance(node, dict) else node) if isinstance(child, (dict, list))]
+
+
 def inspect(request):
     """Signature evidence for one request, strongest first."""
     signals = []
-    if SECRET_FILE.match(request["path"]):
+    if SECRET_FILE.search(request["path"]):
         signals.append(Signal("recon", 88, "asking for a secret file", "path", "", request["path"]))
-    elif PROBE.match(request["path"]):
+    elif PROBE.search(request["path"]):
         signals.append(Signal("recon", 70, "probing for sensitive files", "path", "", request["path"]))
     for where, names in (("query", request.get("query")), ("form", request.get("form")), ("json", _paths(request.get("json")))):
         name = next((name for name in names or () if OPERATOR.search(name)), None)
@@ -198,12 +200,19 @@ def inspect(request):
     agent = request.get("headers", {}).get("user-agent", "")
     if SCANNER.search(agent):
         signals.append(Signal("recon", 88, "attack tool user agent", "header", "user-agent", agent))
+    signals += _odd_names(request)
+    signals += _uploads(request)
     for where, name, value, text in _pieces(request):
-        for kind, score, reason, pattern in SIGNATURES:
-            if where == "header" and kind == "ssrf":  # the page a visitor came from may be anywhere
+        markup = where == "text" and text.startswith("<")  # an XML document consists of elements, so only the certain signs count in it
+        for kind, score, reason, start, end in _seen_before(text) if where in ("cookie", "header") and len(text) <= 500 else _matches(text):
+            if score < CERTAIN and (kind == "ssrf" and where in ("cookie", "header") or markup and kind == "xss"):  # the page a visitor came from may be anywhere
                 continue
-            if found := pattern.search(text):
-                signals.append(Signal(kind, score, reason, where, name, value if len(value) <= 2000 else text[max(0, found.start() - 200):][:2000]))
+            if where in ("query", "json", "form") and PASSWORD_FIELD.match(name.rpartition(".")[2]) and reason in UNSURE_IN_PASSWORDS and " " not in value:
+                score = 45  # a good password looks like noise, and noise sometimes looks like this
+            if where in ("cookie", "header"):  # what comes before the attack may be the key to an account
+                signals.append(Signal(kind, score, reason, where, name, re.sub(r"\w", "x", text[max(0, start - 20):start]) + text[start:end + 60][:500]))
+            else:
+                signals.append(Signal(kind, score, reason, where, name, value if len(value) <= 2000 else text[max(0, start - 200):][:2000]))
         if found := AGENT_MANIPULATION.search(text):
             signals.append(Signal("prompt_injection", 75, "text addressed to an AI agent", where, name, value if len(value) <= 2000 else text[max(0, found.start() - 200):][:2000]))
     for where, name, value in values_of(request):
@@ -214,13 +223,75 @@ def inspect(request):
     return sorted(signals, key=lambda signal: -signal.score)
 
 
+# With these alone, a request from the sign-in form is not stopped. "' or 1=1" in a password field still is.
+UNSURE_IN_PASSWORDS = {"quote followed by a SQL comment", "SQL comment after a quote", "function hidden in a variable", "system path with a gap", "list that hides a command",
+                       "PHP code", "script without letters", "template expression", "LDAP filter", "secret file", "path traversal", "condition that borrows the site's own quote"}
+
+
+def _matches(text):
+    """(attack type, score, reason, start, end) for each signature that fits this text."""
+    table, shell_table = ("joined", "joined shell") if SEPARATOR in text else ("all", "shell")
+    if "\\" in text and (plain := CODE_ESCAPE.sub(lambda found: chr(int(found[1] or found[2], 16)), text)) != text:
+        yield from _scan(table, plain.lower())
+    yield from _scan(table, text)
+    yield from _scan(shell_table, text)
+    if (found := IN_PIECES.search(text)) and NAME_IN_PIECES.search(re.sub(r"[\s.+'\"()]", "", text)):
+        yield "command_injection", 90, "name of a function in pieces", found.start(), found.end()
+    if HIDING.search(text):
+        yield from _scan(shell_table, _as_a_shell_reads(text))
+
+
+@lru_cache(4096)
+def _seen_before(text):
+    """A browser sends the same headers and cookies with every request. Only kept in memory."""
+    return list(_matches(text))
+
+
+def _scan(table, text):
+    for kind, score, reason, words, search in fitting(table, SPECIAL.intersection(text), WORDS.search(text) is not None):
+        if words and not any(word in text for word in words):
+            continue
+        if found := search(text):
+            yield kind, score, reason, found.start("here" if "here" in found.re.groupindex else 0), found.end()
+
+
+@lru_cache(4096)
+def _name_signals(name):
+    """Field names are checked too, but a site only has a few and they come back with every request."""
+    return [(kind, score, reason) for kind, score, reason, _, _ in _matches(_decode(name[:500])) if score >= 60]
+
+
+def _odd_names(request):
+    names = [(where, name) for where in ("query", "form", "cookies") for name in request.get(where) or ()] + [("json", name) for name in _keys(request.get("json"))]
+    for where, name in names[:SINGLY]:
+        for kind, score, reason in _name_signals(name.split("#")[0]):
+            yield Signal(kind, score, reason, "cookie" if where == "cookies" else where, name[:80], name[:500])
+    if len(names) > SINGLY:
+        rest = _decode(f" {SEPARATOR} ".join(name for _, name in names[SINGLY:]))
+        for start in range(0, len(rest), PIECE - OVERLAP):
+            for kind, score, reason, begin, _ in _matches(rest[start:start + PIECE]):
+                if score >= 60:
+                    yield Signal(kind, score, reason, names[SINGLY][0], "", rest[start:][max(0, begin - 200):][:500])
+
+
+def _uploads(request):
+    named = [("form", file["field"], file["name"]) for file in request.get("files") or ()]
+    named += [("header", name, value) for name, value in (request.get("others") or {}).items() if re.search(r"file-?_?\.?name|content-disposition", name)]
+    for where, field, name in named:
+        for kind, score, reason, _, _ in _scan("upload", _decode(name)):
+            yield Signal(kind, score, reason, where, field, name[:500])
+    for file in request.get("files") or ():
+        if file.get("code"):
+            yield Signal("other", 88, "program code inside an uploaded file", "form", file["field"], file["name"][:500])
+
+
 def _pieces(request):
     """(where, name, value, portion of its plain text): portions that can be checked quickly, however the visitor cut or padded them."""
     for where, name, value in _texts(request):
         text = _decode(value)
         # A comment may tear an attack apart. But "/*" may also stand inside a quoted value, where it is no comment
         # and would only hide what follows from us. So both readings are checked.
-        for plain in (text, re.sub(r"\s+", " ", _without_comments(text))) if "/*" in text else (text,):
+        for plain in (text, re.sub(r"\s+", " ", _without_comments(re.sub(r"/\*!\d{0,6}([^*]{0,2000})\*/", r" \1 ", text)))) if "/*" in text else (text,):
             for start in range(0, max(1, len(plain)), PIECE - OVERLAP):
                 if start and threading.current_thread() is not threading.main_thread():
                     time.sleep(0.001)  # a long check runs beside the event loop, and lets other visitors go first
@@ -232,7 +303,7 @@ def _pieces(request):
 
 def _texts(request):
     rest, count = [], 0
-    for where, name, value in values_of(request):
+    for where, name, value in _checked(request):
         if not isinstance(value, str):  # numbers and booleans carry no payload
             continue
         count += 1
@@ -240,8 +311,24 @@ def _texts(request):
             rest.append(value)
             continue
         yield where, name, value
+        if inner := _hidden_in_base64(value):
+            yield where, name, inner
     if rest:
-        yield "json", "", " \u241e ".join(rest)
+        yield "json", "", f" {SEPARATOR} ".join(rest)
+
+
+def _checked(request):
+    """Everything the visitor sent. Cookies and rare headers are checked, but never learned from, stored or shown."""
+    yield from values_of(request)
+    for name, value in (request.get("cookies") or {}).items():
+        yield "cookie", name, value
+    for name, value in (request.get("others") or {}).items():
+        yield "header", name, value
+    text = request.get("text") or ""
+    if text.lstrip()[:1] == "<":
+        yield from (("text", "", found[1] or found[2] or found[3]) for found in XML_VALUE.finditer(text))
+    elif re.match(r"[^\s=&<>{\"']{1,60}=", text):  # a form that says it is something else
+        yield from (("text", name, value) for name, value in parse_qsl(text, keep_blank_values=True))
 
 
 ACCOUNT_FIELDS = ("username", "email", "login", "user", "user_login", "log", "identifier", "account", "phone", "name")

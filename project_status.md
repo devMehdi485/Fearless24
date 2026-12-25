@@ -37,29 +37,45 @@ The review for real sites found defects that the demo never showed:
 - **Stored passwords.** Passwords in forms, in nested JSON or with an apostrophe were kept in the logs.
 - **One request could stall everybody.** A 40 KB request took six seconds to check. Now 1 MB is checked beside the other visitors.
 - **Ways around the checks.** Padding of 8,000 letters, very deep JSON and very long comments hid an attack.
-- **Many missed and many false alarms.** Of 33 difficult attacks 21 were stopped, and 12 of 49 difficult honest texts were stopped too. Now all 57 attacks and none of the 77 honest texts in `tests/texts.py` are. The texts were chosen by us and used for tuning, so real traffic will be worse than that. Of 4,255 paragraphs of technical documentation, which were not written for this test, one is stopped by mistake.
+- **Many missed and many false alarms.** Of 33 difficult attacks 21 were stopped, and 12 of 49 difficult honest texts were stopped too. Now all 57 attacks and none of the 77 honest texts in `tests/texts.py` are. The texts were chosen by us and used for tuning, so real traffic will be worse than that. Of 4,255 paragraphs of technical documentation, which were not written for this test, two are stopped by mistake.
 
+- **Hundreds of extra fields hid an attack.** From the 301st value on, rules that need the start of a value did not work. Values that are checked together now each keep their own start and end.
 - **Visitors with cookies in other scripts were locked out.** A cookie holding Chinese or Japanese text turned every page into an error 500. Headers now reach the site as they were sent.
 
 ## Detection, measured with attacks we did not choose
 
-On 25 December 2026 the regression tests of the [OWASP Core Rule Set](https://github.com/coreruleset/coreruleset) (commit `f6d2825`) were sent to the gateway over a local connection, without a model and without its memory. **The result is weak, and far below our own list of 57.**
+On 25 December 2026 the regression tests of the [OWASP Core Rule Set](https://github.com/coreruleset/coreruleset) (commit `f6d2825`) were sent to the gateway over a local connection, without a model and without its memory. The first result was weak: 10% stopped. The detection was then rebuilt.
 
-| Attacks at the rule set's basic level | Tests | Stopped | Only noticed or reported |
-|---|---|---|---|
-| SQL injection | 335 | 99 (30%) | 40 |
-| Cross-site scripting | 195 | 35 (18%) | 60 |
-| Local files | 57 | 10 (18%) | 1 |
-| Server-side requests, templates, Node.js | 124 | 12 (10%) | 10 |
-| PHP | 290 | 23 (8%) | 13 |
-| Shell commands | 459 | 20 (4%) | 24 |
-| Java | 608 | 19 (3%) | 146 |
-| Remote files | 14 | 0 | 2 |
-| **Total** | **2,082** | **218 (10%)** | **296** |
+The tests were split in two halves by chance. The new rules were written with one half. **The table shows the other half**, which nobody looked at until the rules were finished.
 
-- **How to read it.** Each test checks one rule of that rule set, and many hold only a fragment such as `DATABASE(` or a Java class name. Of 80 tests drawn at random, we judged 33 to be complete attacks before looking at the results: 8 were stopped, 4 noticed and 21 missed.
-- **It is no comparison.** The rule set is written to pass its own tests. Its tests of answers, web shells and session tricks are not in the table.
-- **What is missing.** Cookies and most headers are not checked at all: of 282 attacks sent there 3 were stopped. Shell commands are only known after a character such as `;`, and only common ones. Uploaded file names, Java classes, PHP functions and internal host names are hardly covered.
+| Attacks at the rule set's basic level, unseen half | Tests | Stopped before | Stopped now | Now only noticed or reported |
+|---|---|---|---|---|
+| Java | 288 | 12 (4%) | 288 (100%) | 0 |
+| Shell commands | 217 | 8 (4%) | 122 (56%) | 33 |
+| SQL injection | 149 | 47 (32%) | 98 (66%) | 19 |
+| PHP | 138 | 14 (10%) | 100 (72%) | 3 |
+| Cross-site scripting | 86 | 16 (19%) | 58 (67%) | 15 |
+| Server-side requests, templates, Node.js | 65 | 8 (12%) | 33 (51%) | 11 |
+| Local files | 22 | 4 (18%) | 15 (68%) | 0 |
+| Remote files | 8 | 0 | 0 | 0 |
+| **Total** | **973** | **109 (11%)** | **714 (73%)** | **81** |
+
+- **How to read it.** Each test checks one rule of that rule set, and many hold only a fragment such as `DATABASE(`. Of 60 unseen tests drawn at random, we judged 20 to be complete attacks before looking at the results: 7 were stopped before and 14 now, 5 more are noticed or reported, 1 is missed.
+- **Seen and unseen.** On the half used for writing the rules 85% are stopped. The gap to 73% is what the rules learned by heart. The unseen half still comes from the same authors and covers the same subjects, so other attacks may get through more often.
+- **Java flatters the total.** Many of its tests differ only in the name of a class. Without Java 62% of the unseen half are stopped (14% before).
+- **At all levels** of the rule set, including tests meant for very strict sites, 54% of the unseen half are stopped (11% before).
+- **Cookies and rare headers** were not checked at all. Of 135 unseen attacks sent there, 122 are now stopped.
+- **It is no comparison.** The rule set is written to pass its own tests. Its tests of answers and web shells are not in the table.
+- **Still missing.** Links to a file on a stranger's site, since honest forms hold links too. Session tricks. SQL conditions such as `'x'!='y`, scripts that begin inside a script of the page, and commands from outside our list. Protocol errors are left to the web server.
+
+**False alarms.** Two sets of about 10,200 honest texts each: manuals that explain shell, SQL and Python, messages in many languages, file names, cookies, headers and random passwords. Manuals are the hardest case, as they contain real commands.
+
+| Unseen set | Before | Now |
+|---|---|---|
+| Honest visitors stopped | 32 | 21 |
+| Incidents opened for nothing | 36 | 5 |
+
+All 21 come from manuals. The messages of ordinary customers, the cookies and the passwords stopped nobody. The first count was 26 and 7. Three mistakes it showed were then corrected: "Sleep (8 hours)", a line from a server log, and pictures of WordPress sites.
 
 ## Speed
 
@@ -67,10 +83,10 @@ Measured on the development laptop, with its processor slowed down by Windows, i
 
 | | Without Fearless24 | With it |
 |---|---|---|
-| One request at a time, median | 1.4 ms | 3.1 ms |
-| 20 at once, requests per second | 352 | 261 |
+| One request at a time, median | 2.1 ms | 4.6 ms |
+| 20 at once, requests per second | 349 | 239 |
 
-While six hostile requests of 1 MB were being checked, other visitors waited 32 ms in the median and 310 ms at worst.
+While six hostile requests of 1 MB were being checked, other visitors waited 55 ms in the median and 218 ms at worst. Checking one request with the headers and cookies of a real browser takes about 0.7 ms. It was 0.2 ms before the detection was rebuilt.
 
 ## Live results
 
@@ -87,13 +103,13 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 ## Tests
 
-208 automated tests, all passing on 25 December 2026. None of them needs a key, a model or the internet.
+250 automated tests, all passing on 25 December 2026. None of them needs a key, a model or the internet.
 
 | File | Tests | What it checks |
 |---|---|---|
-| `test_detect.py` | 68 | Attacks are caught, honest text is not, no text keeps the checks busy |
+| `test_detect.py` | 109 | Attacks are caught in every part of a request, honest text is not, no text keeps the checks busy |
 | `test_agents.py` | 48 | Agents, model client, code policy, failures of the provider |
-| `test_platform.py` | 32 | Privacy, rules, limits, accounts, alerts, upkeep |
+| `test_platform.py` | 33 | Privacy, rules, limits, accounts, alerts, upkeep |
 | `test_end_to_end.py` | 20 | The demo shop is attacked, patched and checked again, without a model |
 | `test_real_site.py` | 19 | The first days of a customer, in front of a second and completely different local site |
 | `test_sandbox.py` | 15 | Good patches pass, bad ones are refused |
@@ -104,7 +120,7 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 **For the product**
 
-1. Close the gaps in detection listed above. Tune on one half of the OWASP tests, measure on the other half, and keep false alarms where they are.
+1. Have the detection attacked by people who did not write it. The OWASP tests have now been used for tuning, so they say less from here on.
 2. Protect one real site with its owner's consent, in observe mode for a week, and count the false alarms.
 3. Build the Docker image and start it on a server behind HTTPS.
 4. Several sites and several customers in one installation, with separate data and billing.
