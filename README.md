@@ -158,7 +158,7 @@ It compares every answer with the shop's own database, so it does not rely on wh
 - **It misses attacks.** It stopped 73% of 973 basic tests of the OWASP Core Rule Set that were kept unseen while its rules were written, and 62% without the many similar tests for Java. Use it beside an established web application firewall, not in place of one. The figures are in [project_status.md](project_status.md#detection-measured-with-attacks-we-did-not-choose).
 - **A flaw in the logic of a site,** such as a wrong price, looks like normal use. So does a stolen password that is right at the first try.
 - **It does not stop floods from many addresses.** That takes a network provider.
-- **One process protects one site.** While it restarts, the site cannot be reached for about five seconds, and two of them do not share what they know.
+- **One process protects one site.** While it restarts, visitors wait a few seconds on Linux, and are refused for about five seconds on Windows. Two processes do not share what they know.
 - **The proof before isolation needs the code.** For a site that is known by its address only, nothing can be tried, so Fearless24 waits for certain signs instead.
 - **Fixes in your code:** Python is read thoroughly, JavaScript, TypeScript and PHP by pattern, other languages only for secrets. Fixes were proven in containers for Python and PHP. For Node.js they are written, but were not run here. Access checks, listings and password throttling need a model or a person, and stay behind a rule until then.
 - **The decoy shop belongs to the demo.** Attackers of your own site get a block page or an invented file.

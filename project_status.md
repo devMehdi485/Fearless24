@@ -19,7 +19,7 @@ Last updated: 25 December 2026. Setup, design and demo script are in the [README
 | Daily limit for model calls | Done, tested |
 | Several sites in one console, live connections (WebSockets), HTTPS, second factor, sealed log | Done, tested |
 | Reading a site's repository, tracing attacks to their line, proving fixes in containers | Done, tested for Python and PHP |
-| Docker image for a server | Written, never built |
+| Docker image for a server, behind Caddy or nginx, or as a systemd service | Done, tested with the real programs in containers. Never on a rented server |
 | Sentinel, Investigator and Surgeon agents | Done, tested, run live |
 | Decoy shop with files written by the AI and bait passwords | Done, tested, run live |
 | Docker sandbox that judges every patch | Done, tested, run live |
@@ -81,14 +81,16 @@ All 21 come from manuals. The messages of ordinary customers, the cookies and th
 
 ## Speed
 
-Measured on the development laptop, with its processor slowed down by Windows, in front of the second local site:
+Measured with `python measure/speed.py` on the development laptop, whose processor Windows held at 801 of 2904 MHz, in front of a very small and fast site, so that only Fearless24 counts:
 
 | | Without Fearless24 | With it |
 |---|---|---|
-| One request at a time, median | 2.1 ms | 4.6 ms |
-| 20 at once, requests per second | 349 | 239 |
+| One request at a time, median | 0.24 ms | 2.48 ms |
+| 20 visitors without a pause, requests per second | 12,136 | 467 |
 
-While six hostile requests of 1 MB were being checked, other visitors waited 55 ms in the median and 218 ms at worst. Checking one request with the headers and cookies of a real browser takes about 0.7 ms. It was 0.2 ms before the detection was rebuilt.
+Fearless24 adds **2.2 ms** to a request. The first run of this test reached only 263 requests per second: the library's connection pool looked at every open connection for every request. `fearless/lanes.py` replaced it.
+
+While six hostile requests of 1 MB were being checked, other visitors waited 41 ms in the median and 164 ms at worst. Checking one request with the headers and cookies of a real browser takes about 0.7 ms. It was 0.2 ms before the detection was rebuilt.
 
 ## Live results
 
@@ -105,7 +107,7 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 ## Tests
 
-478 automated tests, see the [engineering audit](docs/engineering-audit.md#tests). It also holds the stress run with 14 kinds of attack at once, and what was not proven.
+500 automated tests, see the [engineering audit](docs/engineering-audit.md#tests). It also holds the stress run with 14 kinds of attack at once, and what was not proven.
 
 ## Still open
 

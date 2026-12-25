@@ -6,7 +6,7 @@ Visitors reach a web server with a certificate, it hands them to Fearless24, and
 visitor ── HTTPS ──> Caddy or nginx ──> Fearless24 ──> your site
 ```
 
-**What was tried:** Fearless24 on Windows, and on Linux in a container without root, without a writable program and without a network. HTTPS by Fearless24 itself. **What was not:** the Docker image in this repository was never built, and neither the systemd service below nor Caddy or nginx in front was ever started. Go through the [checks](#check-it-before-visitors-arrive) below before you rely on any of them.
+**What was tried:** all of it on one computer, in containers: this image with this compose file behind Caddy, the nginx settings that the console shows, and the systemd service below on Debian 13. `tests/test_server.py` and `tests/test_systemd.py` do it again. **What was not:** a rented server, a public domain with a certificate from Let's Encrypt, and real visitors. Go through the [checks](#check-it-before-visitors-arrive) below before you rely on it.
 
 ## 1. Choose how to run it
 
@@ -111,7 +111,8 @@ The site must accept connections from Fearless24 only. If its old address still 
 
 ## Keep it running
 
-- **It is one process for each site.** While it restarts, about five seconds, the site cannot be reached. Two of them do not share what they know, so a second one is a cold spare, not a partner.
+- **It is one process for each site.** When it ends, it starts again by itself. On Linux its port stays open meanwhile, so visitors wait two to five seconds and get their page. If it is not back after 30 seconds, they get an error. A request that is being answered at that moment is lost, and so are live connections. Two processes do not share what they know, so a second one is a cold spare, not a partner.
+- **When all of Fearless24 restarts,** for an update, Caddy holds visitors back for up to 30 seconds. nginx cannot do that, and answers 502 for some seconds.
 - **To go around it in an emergency,** point the web server at the site directly. Keep that configuration ready.
 - **Back up** the data folder. It holds the rules, the accounts, the log of decisions and the GitHub token, so treat the copy like a password.
 - **Watch** `/healthz` on the console's port.
