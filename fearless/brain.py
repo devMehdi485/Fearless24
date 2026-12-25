@@ -200,10 +200,12 @@ class Brain:
         clients = {actor["client"] for actor in incident["actors"]}
         recent = [event for event in self.store.history if event["at"] > time.time() - 900]
         mine = [event for event in recent if event["ip"] in ips]
+        answered = {"app": "the real site", "limited": "refused, too many requests", "decoy": "refused by the block page or a decoy" if self.remote else "decoy with invented data"}
         start, people = mine[0]["at"] if mine else 0, {}  # a model needs no addresses to tell visitors apart
         steps = [{
             "second": round(event["at"] - start, 1), "visitor": people.setdefault(event["ip"], len(people) + 1), "method": event["request"]["method"], "path": event["request"]["path"],
             "input": json.dumps(next((event["request"][part] for part in (*FIELDS, "text") if event["request"].get(part)), ""))[:200], "status": event["status"],
+            "answered_by": answered[event["route"]],
             "finding": event["signals"][0]["attack_type"] if event["signals"] and event["score"] >= config.REVIEW_AT else None,
         } for event in mine]
         # Generic browsers are shared by many people, so this is context for the analyst, not proof.

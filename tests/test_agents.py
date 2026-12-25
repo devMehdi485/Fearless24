@@ -7,6 +7,7 @@ import asyncio
 import json
 import runpy
 import threading
+import time
 
 import httpx
 import pytest
@@ -62,11 +63,33 @@ def test_a_flood_of_one_shape_costs_one_call(model):
     sentinel = Sentinel(llm)
 
     async def flood():
-        for _ in range(50):
-            await sentinel.assess(event(), "same")
+        together = await asyncio.gather(*[sentinel.assess(event(), "same") for _ in range(25)])
+        return [*together, *[await sentinel.assess(event(), "same") for _ in range(25)]]
 
-    asyncio.run(flood())
-    assert len(llm.requests) == 1
+    assert {result["engine"] for result in asyncio.run(flood())} == {config.SENTINEL_MODEL}
+    assert len(llm.requests) == 1 and not sentinel.asking
+
+
+def test_a_flood_does_not_wait_for_a_model_that_fails(model):
+    sentinel = Sentinel(model(httpx.Response(401, text="bad key")))
+
+    async def flood():
+        return await asyncio.gather(*[sentinel.assess(event(40), "same") for _ in range(25)])
+
+    assert {(result["score"], result["engine"]) for result in asyncio.run(flood())} == {(40, "rules")} and not sentinel.asking
+
+
+def test_the_investigator_learns_who_answered():
+    """Without this the model reported invented data from the decoy as a real leak."""
+    def seen(path, route):
+        return {"ip": "203.0.113.1", "client": "c", "at": time.time(), "status": 200, "route": route, "score": 88, "size": 1,
+                "signals": [{"attack_type": "recon"}], "request": {"method": "GET", "path": path}}
+
+    store = FakeStore()
+    store.history = [seen("/", "app"), seen("/.env", "decoy")]
+    live = type("Live", (), {"remote": False, "source": APP})
+    steps, _ = Brain(live, None, None, store, ModelClient())._history({"actors": [{"ip": "203.0.113.1", "client": "c"}]})
+    assert [step["answered_by"] for step in steps] == ["the real site", "decoy with invented data"]
 
 
 @pytest.mark.parametrize("answer", ["I cannot help with that", 401, '{"score": "high"}'])

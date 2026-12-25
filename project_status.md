@@ -56,20 +56,21 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 | Models | Holes patched by the AI | Honest visitors in the decoy | Duration | Price (estimate) |
 |---|---|---|---|---|
-| DeepSeek V4 Flash and V4.1 Flash on A2Agent, 3 runs | 7 of 7 each time | 0 | 102, 151 and 193 s | under $0.03 a run |
+| DeepSeek V4 Flash and V4.1 Flash on A2Agent, 4 runs | 7 of 7 each time | 0 | 102, 144, 151 and 193 s | under $0.03 a run |
 | NVIDIA Nemotron 3 Nano on OpenRouter, free, 1 run | 6 of 7, the last one by the rule-based fix | 6, before the guard below existed | 161 s | $0 |
 
 - **The guard.** The free model took honest shoppers for attackers. Since then an accusation that comes from the AI alone moves nobody, unless the sandbox proves real damage. This was tested with a fake model that accuses everybody, but not yet live with Nemotron.
-- **The latest fix.** Every password shown by the decoy is now watched. After that change only the scan scenario was run live again, not the full demo.
+- **The latest run** was on 25 December 2026, after the changes for real sites: 47 model calls, 41,761 tokens, 144 seconds. The code it put live was checked again in the sandbox afterwards, and all seven holes stay closed.
+- **What it showed.** The AI wrote that attackers had probably received real data, although the decoy had answered them with invented data. It is now told who answered each request. This is tested without a model and not yet seen live.
 
 ## Tests
 
-205 automated tests, all passing on 25 December 2026. None of them needs a key, a model or the internet.
+207 automated tests, all passing on 25 December 2026. None of them needs a key, a model or the internet.
 
 | File | Tests | What it checks |
 |---|---|---|
 | `test_detect.py` | 68 | Attacks are caught, honest text is not, no text keeps the checks busy |
-| `test_agents.py` | 46 | Agents, model client, code policy, failures of the provider |
+| `test_agents.py` | 48 | Agents, model client, code policy, failures of the provider |
 | `test_platform.py` | 31 | Privacy, rules, limits, accounts, alerts, upkeep |
 | `test_end_to_end.py` | 20 | The demo shop is attacked, patched and checked again, without a model |
 | `test_real_site.py` | 19 | The first days of a customer, in front of a second and completely different local site |
@@ -93,7 +94,7 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 1. Try one pull request on a real test repository, or leave this button out of the demo.
 2. Let Adaption improve the uploaded examples and use the result. This costs Adaption credits; the SDK can estimate them first.
-3. Run the full demo once more with the AI on the final version, then record it.
+3. Record the full demo, and check in that run that the AI's summaries no longer speak of a real leak.
 4. Prepare the submission text and the public video (3 minutes at most).
 5. Submit on Devpost before 27 December 2026, 12:00 PM Eastern Time.
 

@@ -9,6 +9,7 @@ Models read text written by attackers. Three limits hold whatever that text says
   - a model cannot dismiss evidence that was certain enough to trap the visitor
   - a model's patch must pass the code policy, the sandbox and a human
 """
+import asyncio
 import logging
 import re
 
@@ -49,17 +50,28 @@ class Sentinel:
     def __init__(self, llm):
         self.llm = llm
         self.seen = {}  # shape of request -> assessment, so a flood costs one call
+        self.asking = {}  # shape of request -> set once the model has answered; the rest of the flood waits for it
 
     async def assess(self, event, shape):
         rule_score = event["score"]
         top = event["signals"][0] if event["signals"] else None
         fallback = {"score": rule_score, "attack_type": top["attack_type"] if top else "none",
                     "reason": top["reason"] if top else "nothing unusual", "engine": "rules"}
+        others = self.asking.get(shape)
+        if others:
+            await others.wait()
         if shape in self.seen:
             cached = self.seen[shape]
             return {**cached, "score": max(cached["score"], rule_score)}
-        if not self.llm.enabled:
+        if others or not self.llm.enabled:
             return fallback
+        self.asking[shape] = asyncio.Event()
+        try:
+            return await self._ask(event, shape, rule_score, fallback)
+        finally:
+            self.asking.pop(shape).set()
+
+    async def _ask(self, event, shape, rule_score, fallback):
         request = {key: event["request"].get(key) for key in ("method", "path", "query", "form", "json", "text", "headers")}
         user = f"Request:\n{quote_untrusted(request)}\nRule findings: {[signal['reason'] for signal in event['signals']] or 'none'}"
         try:
@@ -86,7 +98,9 @@ class Investigator:
     SYSTEM = (
         "You are Investigator, the senior analyst of a web security team. You decide whether an alert is a real attack, using "
         "the visitor's whole history. " + UNTRUSTED_NOTICE +
-        " Say benign only when an ordinary customer would plausibly do all of this. Answer with JSON only: "
+        " Say benign only when an ordinary customer would plausibly do all of this. Each step of the history says who answered it. "
+        "Only the real site can have shown real data. A decoy answers with status 200 and invented data, so never write that an "
+        "attack it answered succeeded or exposed anything. Answer with JSON only: "
         '{"verdict": "malicious|benign|uncertain", "confidence": 0-100, "summary": "two or three plain sentences for a report", '
         '"kill_chain": [{"stage": "Reconnaissance|Weaponization|Exploitation|Credential access|Collection|Exfiltration", '
         '"evidence": "what was seen"}]}'
