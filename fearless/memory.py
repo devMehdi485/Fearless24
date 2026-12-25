@@ -9,14 +9,18 @@ The vectors describe the structure of a payload (hashed character n-grams), whic
 takes well under a millisecond and needs no embedding model.
 """
 import logging
+import sqlite3
 import time
 import uuid
 import zlib
+from functools import partial
 
 import numpy as np
 from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException
 
 from .detect import fingerprint, normalize, skeleton
+from .writer import Writer
 
 log = logging.getLogger("fearless.memory")
 COLLECTION, SIZE = "attacks", 512
@@ -45,28 +49,35 @@ class ImmuneMemory:
     def __init__(self, url="", path=None):
         self.name = "Qdrant server" if url else "Qdrant (embedded)"
         self.resting_until = 0.0
-        if url:
-            self.client = QdrantClient(url=url, timeout=30)
-        elif path:
-            self.client = QdrantClient(path=str(path), force_disable_check_same_thread=True)
-        else:
-            self.client = QdrantClient(":memory:")
-        # Visitors wait for lookups, so those get a second at most, unlike setup and learning.
-        self.lookup = QdrantClient(url=url, timeout=1) if url else self.client
+        # Visitors wait for lookups, so those get a second at most, and without a server they never touch the disk.
+        self.lookup = QdrantClient(url=url, timeout=1) if url else QdrantClient(":memory:")
+        # What is learned is kept by a thread that nobody waits for: see writer.py.
+        self.client = QdrantClient(url=url, timeout=30) if url else QdrantClient(path=str(path), force_disable_check_same_thread=True) if path else self.lookup
+        self.shared, self.writer = bool(url), Writer((ResponseHandlingException, OSError, sqlite3.OperationalError))
         if not self.client.collection_exists(COLLECTION):
-            self._create()
+            self._create(self.client)
+        if self.lookup is not self.client and not self.shared:
+            self._create(self.lookup)
         self.exact = {}
         offset = None
         while True:
-            points, offset = self.client.scroll(COLLECTION, limit=256, offset=offset, with_payload=True)
+            points, offset = self.client.scroll(COLLECTION, limit=256, offset=offset, with_payload=True, with_vectors=True)
             self.exact.update({point.payload["fingerprint"]: point.payload for point in points})
+            if points and self.lookup is not self.client and not self.shared:
+                self.lookup.upsert(COLLECTION, [models.PointStruct(id=point.id, vector=point.vector, payload=point.payload) for point in points])
             if offset is None:
                 break
 
-    def _create(self):
-        self.client.create_collection(
-            COLLECTION, vectors_config=models.VectorParams(size=SIZE, distance=models.Distance.COSINE)
-        )
+    @staticmethod
+    def _create(client):
+        client.create_collection(COLLECTION, vectors_config=models.VectorParams(size=SIZE, distance=models.Distance.COSINE))
+
+    def _both(self, key, name, *args, **options):
+        """Changes what is looked up at once, and what is kept soon."""
+        if not self.shared:
+            getattr(self.lookup, name)(COLLECTION, *args, **options)
+        if self.client is not self.lookup:
+            self.writer.leave(partial(getattr(self.client, name), COLLECTION, *args, **options), key)
 
     def __len__(self):
         return len(self.exact)
@@ -79,8 +90,7 @@ class ImmuneMemory:
             return False
         payload = {"fingerprint": key, "attack_type": attack_type, "shape": skeleton(value)[:300],
                    "incident": incident_id, "learned_at": time.time()}
-        self.client.upsert(COLLECTION, [models.PointStruct(
-            id=str(uuid.uuid5(uuid.NAMESPACE_OID, key)), vector=embed(value), payload=payload)])
+        self._both(key, "upsert", [models.PointStruct(id=str(uuid.uuid5(uuid.NAMESPACE_OID, key)), vector=embed(value), payload=payload)])
         self.exact[key] = payload
         return True
 
@@ -107,16 +117,19 @@ class ImmuneMemory:
         """Unlearns what came from a false alarm."""
         keys = [key for key, payload in self.exact.items() if payload["incident"] == incident_id]
         if keys:
-            self.client.delete(COLLECTION, points_selector=[str(uuid.uuid5(uuid.NAMESPACE_OID, key)) for key in keys])
+            self._both(None, "delete", points_selector=[str(uuid.uuid5(uuid.NAMESPACE_OID, key)) for key in keys])
         for key in keys:
             del self.exact[key]
 
     def forget_all(self):
-        self.client.delete_collection(COLLECTION)
-        self._create()
+        self.writer.settle()
+        for client in {id(client): client for client in (self.client, *([] if self.shared else [self.lookup]))}.values():
+            client.delete_collection(COLLECTION)
+            self._create(client)
         self.exact.clear()
 
     def close(self):
+        self.writer.close()
         self.client.close()
         if self.lookup is not self.client:
             self.lookup.close()

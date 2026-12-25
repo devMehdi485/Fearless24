@@ -95,8 +95,7 @@ class Quarantine:
         keys = [f"{ip}|{client}", *(["session:" + session] if session else [])]
         self.until.update(dict.fromkeys(keys, expires))
         if self.store:
-            with self.store.db:
-                self.store.db.executemany("INSERT OR REPLACE INTO quarantine VALUES (?, ?)", [(key, expires) for key in keys])
+            self.store.keep(*(("INSERT OR REPLACE INTO quarantine VALUES (?, ?)", key, expires) for key in keys))
 
     def holds(self, ip, client, session=""):
         now = time.time()
@@ -110,8 +109,7 @@ class Quarantine:
         for key in keys:
             del self.until[key]
         if self.store:
-            with self.store.db:
-                self.store.db.executemany("DELETE FROM quarantine WHERE visitor = ?", [(key,) for key in keys])
+            self.store.keep(*(("DELETE FROM quarantine WHERE visitor = ?", key) for key in keys))
         return len(keys)
 
     def active(self):

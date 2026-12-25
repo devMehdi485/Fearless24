@@ -6,7 +6,8 @@
 The real image runs in a container with 1 GB, as docker-compose.yml starts it. A second container stands where Caddy
 stands and sends what many visitors send: pages, searches and comments full of odd but honest text, forms, files, and
 from new addresses again and again the attacks of tests/texts.py. Every answer is checked. Every half hour the process of
-the site is killed. One line a minute goes to exports/soak.jsonl, with the memory the container uses.
+the site is killed. One line a minute goes to exports/soak.jsonl, with the memory the container uses and how long the
+disk let it wait.
 """
 import json
 import os
@@ -111,7 +112,7 @@ import os
 for p in filter(str.isdigit, os.listdir('/proc')):
     try:
         if b'GATEWAY_PORT=@@' in open(f'/proc/{p}/environ', 'rb').read().split(b'\\0'):
-            s = dict(l.split(':', 1) for l in open(f'/proc/{p}/status') if ':' in l); print(int(s['VmRSS'].split()[0]) // 1024, len(os.listdir(f'/proc/{p}/fd')), s['Threads'].strip())
+            s = dict(l.split(':', 1) for l in open(f'/proc/{p}/status') if ':' in l); print(int(s['VmRSS'].split()[0]) // 1024, len(os.listdir(f'/proc/{p}/fd')), s['Threads'].strip(), int(open('/sys/fs/cgroup/io.pressure').read().split('total=')[1].split()[0]) // 1000)
     except OSError: pass
 """
 
@@ -132,13 +133,15 @@ def main(minutes):
         visitors = subprocess.Popen(["docker", "run", "--rm", "--name", "fearless24-trial-crowd", "--network", "fearless24-trial_front", "--ip", "172.31.24.2", "--user", "10001", "--memory", "300m",
                                      "-v", f"{(ROOT / 'tests').as_posix()}:/tests:ro", "-v", f"{(ROOT / 'measure').as_posix()}:/measure:ro", IMAGES["server"], "python", "/measure/soak.py", "crowd", str(port), str(minutes * 60)],
                                     stdout=subprocess.PIPE, text=True, encoding="utf-8")
-        began, killed = time.monotonic(), 0
+        began, killed, hung = time.monotonic(), 0, 0
         with log.open("w", encoding="utf-8") as out:
             for line in visitors.stdout:
                 row, at = json.loads(line), (time.monotonic() - began) / 60
                 used = server.inside("fearless24", "python", "-c", LOOK.replace("@@", str(port)), check=False).split()
                 size = server.inside("fearless24", "sh", "-c", "du -sm /data | cut -f1", check=False)
                 row.update(minute=round(at, 1), memory_mb=int(used[0]) if used else None, files=int(used[1]) if used else None, threads=int(used[2]) if used else None, data_mb=int(size or 0))
+                if used:  # how long something in there waited for the disk in this minute
+                    row["disk_ms"], hung = int(used[3]) - hung, int(used[3])
                 if at // KILL_EVERY > killed and at < minutes - 3:
                     killed += 1
                     row["killed"] = "killed" in server.inside("fearless24", "python", "-c", KILL.replace("@@", str(port)), check=False)
@@ -165,12 +168,12 @@ def show(log):
     total = lambda name: sum(row.get(name, 0) for row in rows)
     print(f"{rows[-1]['minute']:.0f} minutes, {total('honest'):,} honest requests, {total('honest_wrong')} of them answered wrongly, {total('attacks'):,} attacks, {total('attack_through')} through, "
           f"{sum(bool(row.get('killed')) for row in rows)} times killed")
-    print(f"{'minutes':>12}{'median ms':>11}{'99 % ms':>9}{'worst ms':>10}{'memory MB':>11}{'files':>7}{'threads':>9}{'data MB':>9}")
+    print(f"{'minutes':>12}{'median ms':>11}{'99 % ms':>9}{'worst ms':>10}{'memory MB':>11}{'files':>7}{'threads':>9}{'data MB':>9}{'disk hung s':>13}")
     step = max(1, len(rows) // 12)
     for at in range(0, len(rows), step):
         some = rows[at:at + step]
         most = lambda name: max((row[name] for row in some if row.get(name) is not None), default=0)
-        print(f"{some[0]['minute']:5.0f} -{some[-1]['minute']:5.0f}{sorted(row['median_ms'] for row in some)[len(some) // 2]:11}{sorted(row['p99_ms'] for row in some)[len(some) // 2]:9}{most('worst_ms'):10}{most('memory_mb'):11}{most('files'):7}{most('threads'):9}{most('data_mb'):9}")
+        print(f"{some[0]['minute']:5.0f} -{some[-1]['minute']:5.0f}{sorted(row['median_ms'] for row in some)[len(some) // 2]:11}{sorted(row['p99_ms'] for row in some)[len(some) // 2]:9}{most('worst_ms'):10}{most('memory_mb'):11}{most('files'):7}{most('threads'):9}{most('data_mb'):9}{sum(row.get('disk_ms') or 0 for row in some) / 1000:13.1f}")
     for row in rows:
         for wrong in row["wrong"]:
             print(f"  minute {row['minute']}: {wrong}")

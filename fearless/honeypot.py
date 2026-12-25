@@ -20,6 +20,7 @@ import secrets
 import sqlite3
 import time
 from collections import deque
+from functools import partial
 
 from target_app import seed
 
@@ -27,6 +28,7 @@ from . import config
 from .detect import PROBE, SECRET_FILE
 from .llm import LLMError, parse_json, quote_untrusted
 from .targets import AppProcess, Toolbox
+from .writer import Writer
 
 log = logging.getLogger("fearless.honeypot")
 
@@ -45,8 +47,8 @@ PASSWORD_LINE = re.compile(r"^([ \t]*[\w.-]*pass(?:word|wd)?\w*[ \t]*[=:][ \t]*[
 
 
 class Honeypot:
-    def __init__(self, llm, live_db):
-        self.llm, self.live_db = llm, live_db
+    def __init__(self, llm, live_db, writer=None):
+        self.llm, self.live_db, self.writer = llm, live_db, writer or Writer()
         self.database = config.DATA / "decoy.db"
         self.people_file = config.DATA / "decoy_people.json"
         self.log_file = config.DATA / "honeypot.jsonl"
@@ -256,9 +258,12 @@ class Honeypot:
             "status": event["status"], "bytes": event["size"], "answered_by": engine,
         }
         self.log.appendleft(entry)
-        with self.log_file.open("a", encoding="utf-8") as file:
-            file.write(json.dumps({**entry, "request": request}) + "\n")
+        self.writer.leave(partial(self._note, json.dumps({**entry, "request": request}) + "\n"), line=True)
         return entry
+
+    def _note(self, line):
+        with self.log_file.open("a", encoding="utf-8") as file:
+            file.write(line)
 
     def forget(self, days):
         """Drops log lines older than the retention period."""
@@ -274,4 +279,4 @@ class Honeypot:
         self.log.clear()
         self.bait.clear()
         self.caught_for.clear()
-        self.log_file.unlink(missing_ok=True)
+        self.writer.leave(partial(self.log_file.unlink, missing_ok=True))

@@ -91,12 +91,14 @@ def test_qdrant_server_remembers(monkeypatch):
     try:
         store.forget_all()
         store.remember("sqli", "' UNION SELECT id, username, email, password_hash FROM users--", "INC-1")
+        assert store.writer.settle()
         again = memory.ImmuneMemory(QDRANT)
         assert len(again) == 1
         variant = "' UNION SELECT id, email, phone, password_hash FROM users WHERE role='admin'--"
         signal = inspect({"method": "GET", "path": "/", "query": {"q": variant}, "headers": {}})[0]
         assert again.recognise(signal)["match"] == "similar"
         again.forget("INC-1")
+        assert again.writer.settle()
         assert again.recognise(signal) is None and len(memory.ImmuneMemory(QDRANT)) == 0
         again.close()
     finally:

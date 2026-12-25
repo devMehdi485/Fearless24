@@ -7,10 +7,12 @@ import secrets
 import sqlite3
 import time
 from collections import deque
+from functools import partial
 from pathlib import Path
 
 from . import config
 from .files import Journal, write_private
+from .writer import ABSENT, Writer
 
 SHOWN = ("id", "at", "ip", "client", "status", "route", "diverted", "score", "overhead_ms")
 CLOSED = ("patched", "shielded", "contained", "dismissed")
@@ -27,10 +29,12 @@ CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, role TEXT, password TEX
 class Store:
     def __init__(self, path):
         self.path = path
-        self.db = sqlite3.connect(path)
-        self.db.execute("PRAGMA journal_mode = WAL")  # a visitor may wait for a write, so writes must be quick
-        self.db.execute("PRAGMA synchronous = NORMAL")
+        self.db = sqlite3.connect(path, check_same_thread=False)  # for reading, from the first visitor on
+        self.db.execute("PRAGMA journal_mode = WAL")  # whoever reads never waits for whoever writes
         self.db.executescript(SCHEMA)
+        self.writer = Writer()
+        self.out = sqlite3.connect(path, check_same_thread=False)  # for the thread of the writer alone
+        self.out.execute("PRAGMA synchronous = NORMAL")
         self.incidents = {}
         for (body,) in self.db.execute("SELECT body FROM incidents ORDER BY number"):
             incident = json.loads(body)
@@ -42,16 +46,30 @@ class Store:
         self._seal_old_entries()
         self.hour = {}  # (hour, attack type) -> [requests, stopped], not written yet
         self.listeners = set()
-        self.journal = Journal(config.EVENT_LOG) if config.EVENT_LOG else None
+        self.journal = Journal(config.EVENT_LOG, self.writer) if config.EVENT_LOG else None
+
+    def keep(self, *statements, key=None, value=None):
+        """Has SQL statements carried out soon, all of them or none. Nobody waits for the disk here, see writer.py."""
+        self.writer.leave(partial(self._carry_out, statements), key, value)
+
+    def _carry_out(self, statements):
+        with self.out:
+            for statement, *values in statements:
+                self.out.execute(statement, values)
 
     # --- settings ----------------------------------------------------------------------
     def get(self, name, default=None):
-        row = self.db.execute("SELECT value FROM settings WHERE name = ?", (name,)).fetchone()
-        return json.loads(row[0]) if row else default
+        text = self.writer.left(("setting", name))
+        if text is ABSENT:
+            text = (self.db.execute("SELECT value FROM settings WHERE name = ?", (name,)).fetchone() or (None,))[0]
+        return json.loads(text) if text is not None else default
 
     def put(self, name, value):
-        with self.db:
-            self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (name, json.dumps(value)))
+        text = json.dumps(value)
+        self.keep(("INSERT OR REPLACE INTO settings VALUES (?, ?)", name, text), key=("setting", name), value=text)
+
+    def drop(self, name):
+        self.keep(("DELETE FROM settings WHERE name = ?", name), key=("setting", name))
 
     # Each entry of the log carries a seal over itself and the entry before it, made with a key that is not in the
     # database. Whoever changes, removes or inserts an entry with a database tool breaks the chain from there on.
@@ -72,25 +90,28 @@ class Store:
                     self.db.execute("UPDATE audit SET seal = ? WHERE rowid = ?", (last, number))
                 self.db.execute("INSERT OR REPLACE INTO settings VALUES ('audit_head', ?)", (json.dumps(self._head(last)),))
 
-    def _head(self, seal):
+    def _head(self, seal, db=None):
         """How many entries there are and what the last one looks like. Without it, cutting off the end would go unnoticed."""
-        count = self.db.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+        count = (db or self.db).execute("SELECT COUNT(*) FROM audit").fetchone()[0]
         return {"count": count, "seal": hmac.new(self.key, f"{count} {seal}".encode(), hashlib.sha256).hexdigest()}
 
     def audit(self, who, action, detail=""):
         """Who decided what. The console can read this list and has no way to change it."""
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")  # the command line may write at the same moment
-            row = self.db.execute("SELECT seal FROM audit ORDER BY rowid DESC LIMIT 1").fetchone()
-            entry = (time.time(), who, action, detail)
+        self.writer.leave(partial(self._audit, time.time(), who, action, detail))
+
+    def _audit(self, *entry):
+        with self.out:
+            self.out.execute("BEGIN IMMEDIATE")  # the command line may write at the same moment
+            row = self.out.execute("SELECT seal FROM audit ORDER BY rowid DESC LIMIT 1").fetchone()
             seal = self._seal(row[0] if row else "", *entry)
-            self.db.execute("INSERT INTO audit (at, who, action, detail, seal) VALUES (?, ?, ?, ?, ?)", (*entry, seal))
-            self.db.execute("INSERT OR REPLACE INTO settings VALUES ('audit_head', ?)", (json.dumps(self._head(seal)),))
+            self.out.execute("INSERT INTO audit (at, who, action, detail, seal) VALUES (?, ?, ?, ?, ?)", (*entry, seal))
+            self.out.execute("INSERT OR REPLACE INTO settings VALUES ('audit_head', ?)", (json.dumps(self._head(seal, self.out)),))
         if self.journal:
-            self.journal.note("decision", {"who": who, "action": action, "detail": detail, "seal": seal})
+            self.journal.write(self.journal.line("decision", {**dict(zip(("who", "action", "detail"), entry[1:])), "seal": seal}))
 
     def audit_intact(self):
         """Checks the whole chain. Returns (whether it holds, how many entries were checked, when the first wrong one was made)."""
+        self.writer.settle()
         last, count = "", 0
         for at, who, action, detail, seal in self.db.execute("SELECT at, who, action, detail, seal FROM audit ORDER BY rowid"):
             last = self._seal(last, at, who, action, detail)
@@ -102,38 +123,38 @@ class Store:
 
     def audit_lines(self):
         """The whole log with its seals, for an auditor or another system."""
+        self.writer.settle()
         for row in self.db.execute("SELECT at, who, action, detail, seal FROM audit ORDER BY rowid"):
             yield json.dumps(dict(zip(("at", "who", "action", "detail", "seal"), row)), ensure_ascii=False) + "\n"
 
     def audited(self, limit=100):
+        self.writer.settle()
         return [dict(zip(("at", "who", "action", "detail"), row)) for row in self.db.execute("SELECT at, who, action, detail FROM audit ORDER BY rowid DESC LIMIT ?", (limit,))]
 
     # --- upkeep --------------------------------------------------------------------------
     def tick(self):
-        """Writes the statistics of the last minutes."""
-        with self.db:
-            self.db.executemany(
-                "INSERT INTO hours VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET requests = requests + excluded.requests, stopped = stopped + excluded.stopped",
-                [(*key, *counts) for key, counts in self.hour.items()])
-            self.db.execute("DELETE FROM quarantine WHERE until < ?", (time.time(),))
-            if self.hour:  # somebody was counted. The command line, which counts nobody, must not write old numbers back
-                self.db.execute("INSERT OR REPLACE INTO settings VALUES ('totals', ?)", (json.dumps(self.totals),))
+        """Has the statistics of the last minutes written."""
+        statements = [("DELETE FROM quarantine WHERE until < ?", time.time())]
+        if self.hour:  # somebody was counted. The command line, which counts nobody, must not write old numbers back
+            statements += [("INSERT INTO hours VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET requests = requests + excluded.requests, stopped = stopped + excluded.stopped", *key, *counts)
+                           for key, counts in self.hour.items()]
+            statements.append(("INSERT OR REPLACE INTO settings VALUES ('totals', ?)", json.dumps(self.totals)))
+        self.keep(*statements)
         self.hour.clear()
 
     def forget(self, days):
         """Deletes what is older than the retention period. Open incidents stay, whatever their age."""
         limit = time.time() - days * 86400
         old = [item for item in self.incidents.values() if item["status"] in CLOSED and item["updated_at"] < limit]
-        with self.db:
-            for incident in old:
-                self.db.execute("DELETE FROM incidents WHERE number = ?", (incident["number"],))
-                del self.incidents[incident["id"]]
-            self.db.execute("DELETE FROM hours WHERE hour < ?", (limit // 3600,))
+        for incident in old:
+            del self.incidents[incident["id"]]
+        self.keep(*(("DELETE FROM incidents WHERE number = ?", incident["number"]) for incident in old), ("DELETE FROM hours WHERE hour < ?", limit // 3600))
         return old
 
     def statistics(self, days):
         """Requests and stopped attacks per day and kind, for the summary."""
         self.tick()
+        self.writer.settle()
         since = (time.time() - days * 86400) // 3600
         return [dict(zip(("day", "attack_type", "requests", "stopped"), row)) for row in self.db.execute(
             "SELECT date(hour * 3600, 'unixepoch') AS day, attack_type, SUM(requests), SUM(stopped) FROM hours WHERE hour >= ? GROUP BY 1, 2 ORDER BY 1", (since,))]
@@ -151,8 +172,7 @@ class Store:
         incident["updated_at"] = time.time()
         if note:
             incident["timeline"].append({"at": time.time(), "agent": agent, "note": note})
-        with self.db:
-            self.db.execute("INSERT OR REPLACE INTO incidents VALUES (?, ?)", (incident["number"], json.dumps(incident)))
+        self.keep(("INSERT OR REPLACE INTO incidents VALUES (?, ?)", incident["number"], json.dumps(incident)), key=("incident", incident["number"]))
         self.emit("incident", self.public(incident))
 
     @staticmethod
@@ -202,10 +222,9 @@ class Store:
         return queue
 
     def reset(self):
-        with self.db:
-            for table in ("incidents", "quarantine", "hours"):
-                self.db.execute(f"DELETE FROM {table}")
-            self.db.execute("DELETE FROM settings WHERE name IN ('rules', 'habits', 'last_incident', 'totals', 'dataset')")
+        self.keep(*((f"DELETE FROM {table}",) for table in ("incidents", "quarantine", "hours")))
+        for name in ("rules", "habits", "last_incident", "totals", "dataset"):
+            self.drop(name)
         self.hour.clear()
         self.incidents.clear()
         self.traffic.clear()
@@ -215,6 +234,8 @@ class Store:
 
     def close(self):
         self.tick()
+        self.writer.leave(self.out.close)
+        self.writer.close()
         self.db.close()
         if self.journal:
             self.journal.close()

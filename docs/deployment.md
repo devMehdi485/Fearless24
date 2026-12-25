@@ -115,4 +115,5 @@ The site must accept connections from Fearless24 only. If its old address still 
 - **When all of Fearless24 restarts,** for an update, Caddy holds visitors back for up to 30 seconds. nginx cannot do that, and answers 502 for some seconds.
 - **To go around it in an emergency,** point the web server at the site directly. Keep that configuration ready.
 - **Back up** the data folder. It holds the rules, the accounts, the log of decisions and the GitHub token, so treat the copy like a password.
+- **Leave room on the disk.** When it is full or hangs, the site stays protected and nobody waits. What happens is written down once the disk answers again, and the console says so. Whatever is not written by then is lost if the program ends.
 - **Watch** `/healthz` on the console's port.

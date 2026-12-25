@@ -2,7 +2,6 @@
 import base64
 import hashlib
 import hmac
-import json
 import secrets
 import struct
 import time
@@ -38,8 +37,7 @@ class Accounts:
 
     # --- the second factor -----------------------------------------------------------------
     def _second(self, name):
-        row = self.store.db.execute("SELECT value FROM settings WHERE name = ?", ("second factor " + name,)).fetchone()
-        return json.loads(row[0]) if row else {}
+        return self.store.get("second factor " + name, {})
 
     def has_second(self, name):
         return bool(self._second(name.strip().lower()).get("on"))
@@ -81,9 +79,8 @@ class Accounts:
 
     def end_second(self, name, who):
         name = name.strip().lower()
-        with self.store.db:
-            gone = self.store.db.execute("DELETE FROM settings WHERE name = ?", ("second factor " + name,)).rowcount
-        if gone:
+        if self._second(name):
+            self.store.drop("second factor " + name)
             self.store.audit(who, f"removed the second factor of {name}")
 
     def _role(self, name):
@@ -106,19 +103,24 @@ class Accounts:
         if len(password) < SHORTEST:
             raise AccountError(f"The password needs at least {SHORTEST} characters")
         salt = secrets.token_bytes(16)
-        with self.store.db:
-            self.store.db.execute("INSERT OR REPLACE INTO users VALUES (?, ?, ?)", (name, role, f"{salt.hex()}${_hash(password, salt)}"))
+        self.store.keep(("INSERT OR REPLACE INTO users VALUES (?, ?, ?)", name, role, f"{salt.hex()}${_hash(password, salt)}"))
         self.sessions = {key: value for key, value in self.sessions.items() if value[0] != name}  # whoever was in with the old password is out
         self.store.audit("command line", f"set up the account {name}", role)
+        self._written()
 
     def remove(self, name):
         name = name.strip().lower()
         if self._role(name) is None:
             raise AccountError(f"There is no account {name}")
-        with self.store.db:
-            self.store.db.execute("DELETE FROM users WHERE name = ?", (name,))
+        self.store.keep(("DELETE FROM users WHERE name = ?", name))
         self.store.audit("command line", f"removed the account {name}")
         self.end_second(name, "command line")
+        self._written()
+
+    def _written(self):
+        """Accounts are looked up on the disk, because the command line changes them while the program runs."""
+        if not self.store.writer.settle(20):
+            raise AccountError(f"The disk did not take this: {self.store.writer.trouble or 'no answer for 20 seconds'}")
 
     def _guessing(self, key):
         window = self.failed[key]

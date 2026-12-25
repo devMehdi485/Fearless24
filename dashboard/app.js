@@ -86,6 +86,8 @@ function notices(status) {
     list.push(["warning", "Observe mode: nothing is stopped. " + (totals.would_stop ? `${plural(totals.would_stop, "request")} would have been stopped so far.` : "Attacks are reported here, and rules can be prepared.")]);
   }
   if (problems.own_errors) list.push(["critical", `${plural(problems.own_errors, "request")} could not be checked because of a defect in Fearless24, see its log.`]);
+  if (problems.unwritten > 5) list.push(["critical", `The disk has not taken anything for ${problems.unwritten} seconds. The site stays protected, but what happens is only written down once the disk answers. Is it full?`]);
+  if (problems.lines_lost) list.push(["serious", `${plural(problems.lines_lost, "line")} of the log for other systems could not be written.`]);
   if (status.bus.dropped) list.push(["serious", `${plural(status.bus.dropped, "request")} came too fast to be recorded. They were still checked.`]);
   if (alerts.last_error) list.push(["warning", `The last alert was not delivered: ${alerts.last_error}.`]);
   return list;

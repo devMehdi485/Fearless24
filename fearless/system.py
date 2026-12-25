@@ -7,6 +7,7 @@ import socket
 import sys
 import threading
 import time
+from functools import partial
 
 import uvicorn
 
@@ -60,7 +61,7 @@ class System:
         self.llm = llm or ModelClient(store=self.store)
         self.memory = ImmuneMemory(config.QDRANT_URL, config.DATA / "memory")
         self.bus = await event_bus.connect(config.REDIS_URL)
-        self.honeypot = Honeypot(self.llm, self.live_db)
+        self.honeypot = Honeypot(self.llm, self.live_db, self.store.writer)
         await asyncio.gather(self.live.start(), self.honeypot.start(original))
         self.prover = Prover(original, self.honeypot.ordinary) if original else None
         self.gateway = Gateway(self.live, self.honeypot, self.memory, self.bus, self.policy, self.prover)
@@ -118,8 +119,8 @@ class System:
                 if config.RETENTION_DAYS and time.monotonic() - cleaned > 86400:
                     cleaned = time.monotonic()
                     for incident in self.store.forget(config.RETENTION_DAYS):
-                        shutil.rmtree(config.EXPORTS / incident["id"], ignore_errors=True)
-                    await asyncio.to_thread(self.honeypot.forget, config.RETENTION_DAYS)
+                        self.store.writer.leave(partial(shutil.rmtree, config.EXPORTS / incident["id"], ignore_errors=True))
+                    self.store.writer.leave(partial(self.honeypot.forget, config.RETENTION_DAYS))
             except Exception:
                 log.exception("The upkeep did not finish and runs again in a minute")
 
@@ -186,8 +187,8 @@ class System:
         await self.llm.close()
         await self.alerts.close()
         self.policy.tick()
-        self.memory.close()
         self.store.close()
+        self.memory.close()
 
 
 async def serve():

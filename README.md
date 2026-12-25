@@ -172,7 +172,7 @@ It compares every answer with the shop's own database, so it does not rely on wh
 | `fearless/door.py`, `gateway.py`, `websocket.py`, `capture.py` | Connections, requests and live messages |
 | `fearless/detect.py`, `signatures.py`, `leaks.py` | What looks like an attack, and what an answer must not carry out |
 | `fearless/proof.py`, `sandbox.py`, `sandbox/` | Trying a request or a patch in locked containers |
-| `fearless/policy.py`, `accounts.py`, `alerts.py`, `store.py` | Modes, rules and habits; who may decide; messages; what is kept |
+| `fearless/policy.py`, `accounts.py`, `alerts.py`, `store.py`, `writer.py` | Modes, rules and habits; who may decide; messages; what is kept, and the thread that writes it |
 | `fearless/agents.py`, `brain.py`, `llm.py`, `memory.py`, `bus.py` | Agents, their coordination, memory and event stream |
 | `fearless/honeypot.py`, `targets.py` | The decoy, and swapping versions without downtime |
 | `fearless/fleet.py` | Several sites behind one console |

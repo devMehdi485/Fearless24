@@ -29,7 +29,7 @@ def _example(event, score, kind, reason):
     }
 
 
-def export(store, path):
+def examples(store):
     attacks, honest = {}, {}
     cleared = [request for item in store.incidents.values() if item["status"] == "dismissed" for request in item["requests"]]
     # What a thief asked for before being caught looks ordinary, but it is no example of an honest customer.
@@ -45,6 +45,11 @@ def export(store, path):
         elif event["route"] == "app" and not top and event["status"] < 400 and event["ip"] not in caught:
             row = _example(event, 0, "none", "ordinary request")
             honest[row["prompt"]] = row
+    return attacks, honest
+
+
+def save(found, path):
+    attacks, honest = found
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as file:
         for row in [*attacks.values(), *honest.values()]:

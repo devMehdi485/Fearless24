@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+from functools import partial
 
 from . import config, reports, sandbox, source
 from .agents import NAMES, Investigator, Sentinel, Surgeon
@@ -205,6 +206,9 @@ class Brain:
                 found.append(past["request"])
         return found[-12:] or [event["request"]]
 
+    def _export(self, incident):
+        self.store.writer.leave(partial(reports.export, incident), key=("files", incident["id"]))
+
     def _learn(self, incident, signal):
         if self.memory.remember(incident["attack_type"], signal["value"], incident["id"]):
             self.store.save(incident, "Payload shape added to immune memory", "Memory")
@@ -267,7 +271,7 @@ class Brain:
                     self.store.save(incident, "Answered with invented data. The visitor stays on the real site, because asking alone does no harm." if bait else
                                               ("Only the AI finds this suspicious, and replaying" if incident.get("model_only") else "Replaying") +
                                               " it in the sandbox did no harm. The visitor stays on the real site.", "Sandbox")
-                    reports.export(incident)
+                    self._export(incident)
                     return
                 incident["model_only"] = False
                 self.store.save(incident, "Replaying the request in the sandbox did real damage", "Sandbox")
@@ -281,7 +285,7 @@ class Brain:
                 self.store.save(incident, "Visitor moved to the decoy", "Gateway")
             if incident["status"] == "patching":
                 self._spawn(self._operate(incident), incident)
-        reports.export(incident)
+        self._export(incident)
 
     def _lock_out(self, incident):
         for actor in incident["actors"]:
@@ -356,7 +360,7 @@ class Brain:
         if plan is None:
             incident["status"] = "contained"
             note("No matching code in the protected app, so there is nothing to patch")
-            reports.export(incident)
+            self._export(incident)
             return
         result = await self.surgeon.operate(code, incident, plan, self._regressions(incident), note)
         if result["status"] == "ready":
@@ -369,7 +373,7 @@ class Brain:
         else:
             incident["status"] = {"not_vulnerable": "contained", "unverified": "needs_attention", "failed": "needs_attention"}[result["status"]]
             note(result["reason"])
-        reports.export(incident)
+        self._export(incident)
         await self._autopilot(incident)
 
     async def _autopilot(self, incident):
@@ -411,7 +415,7 @@ class Brain:
         else:
             incident["status"] = "needs_attention"
             note(result["reason"])
-        reports.export(incident)
+        self._export(incident)
 
     # --- human decisions ---------------------------------------------------------------------
     def _get(self, incident_id, *allowed):
@@ -430,7 +434,7 @@ class Brain:
                 self.policy.add(incident["patch"]["rule"], who)
                 incident["status"] = "shielded"
                 self.store.save(incident, "Rule approved" + (". It takes effect in protect mode." if self.observing else " and in force"), who)
-                reports.export(incident)
+                self._export(incident)
                 return incident
             patch, code = incident["patch"], self.live.source
             handler = source.handler_named(code, patch["handler"])
@@ -449,8 +453,8 @@ class Brain:
             incident["status"] = "patched"
             self.store.save(incident, f"Approved and live as version {self.live.version}, without downtime", who)
             self.store.audit(who, f"deployed the patch of {incident_id}", incident["title"])
-            (config.DATA / "deployed_app.py").write_text(patched, encoding="utf-8")
-            reports.export(incident)
+            self.store.writer.leave(partial((config.DATA / "deployed_app.py").write_text, patched, encoding="utf-8"))
+            self._export(incident)
             for other in self.store.incidents.values():
                 if other["status"] == "patch_ready" and other["patch"]["handler"] == patch["handler"]:
                     self._rewrite(other)

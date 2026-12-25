@@ -8,6 +8,7 @@ import json
 import runpy
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -418,7 +419,7 @@ def test_helpers_may_not_run_code():
 
 
 class FakeStore:
-    history = ()
+    history, writer = (), SimpleNamespace(leave=lambda work, key=None: work())
 
     def __init__(self):
         self.incidents = {}
@@ -661,7 +662,7 @@ def test_a_false_alarm_becomes_an_honest_example(tmp_path):
     store.history = [plain, thief, alarm, attack]
     store.incidents = {"INC-001": {"status": "dismissed", "requests": [alarm["request"]], "actors": [{"ip": "192.0.2.1"}]},
                        "INC-002": {"status": "patched", "requests": [], "actors": [{"ip": "203.0.113.9"}]}}
-    result = dataset.export(store, tmp_path / "data.jsonl")
+    result = dataset.save(dataset.examples(store), tmp_path / "data.jsonl")
     assert (result["attacks"], result["honest"]) == (1, 2)
     rows = [json.loads(line) for line in (tmp_path / "data.jsonl").read_text(encoding="utf-8").splitlines()]
     assert {json.loads(row["completion"])["score"] for row in rows if "select one" in row["prompt"]} == {0}

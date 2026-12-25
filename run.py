@@ -7,10 +7,13 @@ python run.py users
 """
 import argparse
 import asyncio
+import atexit
 import getpass
 import logging
 import os
+import queue
 import sys
+from logging.handlers import QueueHandler, QueueListener
 
 
 def accounts(command, name, viewer):
@@ -54,6 +57,12 @@ if __name__ == "__main__":
         from fearless.system import serve
 
         logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s: %(message)s")
+        # The log goes to a disk too, and no visitor may wait for that one either.
+        root, lines = logging.getLogger(), queue.SimpleQueue()
+        listener = QueueListener(lines, *root.handlers)
+        root.handlers = [QueueHandler(lines)]
+        listener.start()
+        atexit.register(listener.stop)
         try:
             asyncio.run(serve())
         except KeyboardInterrupt:

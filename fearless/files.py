@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import time
+from functools import partial
 from logging import handlers, makeLogRecord
 
 
@@ -26,15 +27,22 @@ class Journal:
     entries are the same the console shows. Five files of 50 MB are kept."""
     KEPT = {"incident": ("id", "title", "status", "attack_type", "score", "method", "route", "count", "updated_at")}
 
-    def __init__(self, path):
+    def __init__(self, path, writer):
+        self.writer = writer
         self.file = handlers.RotatingFileHandler(path, maxBytes=50_000_000, backupCount=5, encoding="utf-8", delay=True)
 
     def note(self, kind, data):
+        self.writer.leave(partial(self.write, self.line(kind, data)), line=True)
+
+    def line(self, kind, data):
         from . import config
 
         kept = {key: data[key] for key in self.KEPT.get(kind, data) if key in data}
         moment = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        self.file.emit(makeLogRecord({"msg": json.dumps({"time": moment, "site": config.SITE_NAME, "kind": kind, **kept}, ensure_ascii=False)}))
+        return json.dumps({"time": moment, "site": config.SITE_NAME, "kind": kind, **kept}, ensure_ascii=False)
+
+    def write(self, line):
+        self.file.emit(makeLogRecord({"msg": line}))
 
     def close(self):
         self.file.close()

@@ -8,6 +8,7 @@ import asyncio
 import hmac
 import json
 import time
+from functools import partial
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -102,6 +103,8 @@ def build(system):
                 return JSONResponse({"detail": "Your account may look, not decide"}, 403)
         request.state.user = user
         response = await call_next(request)
+        if request.method != "GET":
+            await store.writer.settled()  # what a person decided is confirmed once it is written, or after ten seconds with a warning on the page
         # Attack payloads are displayed here, so the page may run its own script file and nothing else.
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; "
@@ -109,6 +112,11 @@ def build(system):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    async def written():
+        """Reading the records comes after what is not written yet. This process also serves the visitors, so it must not simply wait."""
+        if not await store.writer.settled():
+            raise HTTPException(503, "The disk does not answer at the moment")
 
     def status():
         llm = system.llm
@@ -123,7 +131,7 @@ def build(system):
                     "in_use": llm.budget.total - llm.budget.free, "waiting": len(llm.budget.waiting), "stats": llm.stats,
                     "models": {"Sentinel": config.SENTINEL_MODEL, "Investigator": config.INVESTIGATOR_MODEL, "Surgeon": config.SURGEON_MODEL}},
             "github": bool((config.GITHUB_REPO or guardian.connection) and guardian.token()), "autopilot": policy.autopilot, "adaption": bool(config.ADAPTION_API_KEY) and not remote,
-            "gateway_port": config.GATEWAY_PORT, "mode": policy.mode, "problems": gateway.problems,
+            "gateway_port": config.GATEWAY_PORT, "mode": policy.mode, "problems": {**gateway.problems, "unwritten": max(store.writer.stuck, system.memory.writer.stuck), "lines_lost": store.writer.lost},
             "site": {"name": config.SITE_NAME, "remote": remote, "url": config.PROTECT_URL, "up": gateway.site_up}, "empty": remote and not config.PROTECT_URL,
             "proofs": {**system.prover.tally, "ms": round(sorted(gateway.held_back)[int(len(gateway.held_back) * 0.95)]) if gateway.held_back else None} if system.prover else None,
             "deployed": None if remote else {"drained": system.live.drained["requests"], "cut": system.live.drained["cut"], "leaving": len(system.live.leaving)},
@@ -364,18 +372,18 @@ def build(system):
         if config.GITHUB_TOKEN:
             raise HTTPException(409, "The token comes from .env. Change it there")
         before = guardian.token()
-        guardian.keep_token(given.token.strip())
+        await asyncio.to_thread(guardian.keep_token, given.token.strip())
         try:
             found = await writable()
         except GitHubError as error:
-            guardian.keep_token(before)
+            await asyncio.to_thread(guardian.keep_token, before)
             raise HTTPException(409, str(error))
         store.audit(request.state.user[0], f"connected GitHub as {found['who']}")
         return found
 
     @app.delete("/api/code/token")
     async def forget_token(request: Request):
-        guardian.keep_token("")
+        await asyncio.to_thread(guardian.keep_token, "")
         store.audit(request.state.user[0], "removed the GitHub token")
         return guardian.public()
 
@@ -390,7 +398,7 @@ def build(system):
         found = await on_github(device.finish())
         if found is None:
             return {"waiting": True}
-        guardian.keep_token(found)
+        await asyncio.to_thread(guardian.keep_token, found)
         listed = await on_github(writable())
         store.audit(request.state.user[0], f"connected GitHub as {listed['who']}")
         return listed
@@ -489,23 +497,29 @@ def build(system):
 
     @app.get("/api/audit")
     async def audit():
+        await written()
         whole, count, broken_at = store.audit_intact()
         return {"audit": store.audited(), "accounts": accounts.list(), "intact": whole, "entries": count, "broken_at": broken_at}
 
     @app.get("/api/audit/export")
     async def audit_export():
+        await written()
         return PlainTextResponse("".join(store.audit_lines()), media_type="application/x-ndjson", headers={"content-disposition": "attachment; filename=decisions.jsonl"})
 
     @app.get("/api/summary")
     async def summary(days: int = 30):
         days = max(1, min(days, 365))
+        store.tick()
+        await written()
         return PlainTextResponse(reports.summary(store, policy, days), headers={"content-disposition": f'attachment; filename="summary-{days}-days.md"'})
 
     @app.get("/api/incidents/{incident_id}/files/{name}")
     async def download(incident_id: str, name: str):
         if incident_id not in store.incidents or name not in EXPORT_FILES:
             raise HTTPException(404, "No such file")
-        path = reports.export(store.incidents[incident_id]) / name
+        store.writer.leave(partial(reports.export, store.incidents[incident_id]), key=("files", incident_id))
+        await written()
+        path = config.EXPORTS / incident_id / name
         if not path.exists():
             raise HTTPException(404, "Not available for this incident")
         return FileResponse(path, media_type="text/plain", filename=f"{incident_id}-{name}")
@@ -546,7 +560,7 @@ def build(system):
             raise HTTPException(409, {"dataset_id": "Upload the examples first", "price": "Ask for the price first", "result_id": "Nothing is being improved", "exported": "Export the examples first"}[needed])
         try:
             if action == "export":
-                known = {"exported": dataset.export(store, exported) | {"at": time.time()}}  # new examples, so what Adaption has is old
+                known = {"exported": await asyncio.to_thread(dataset.save, dataset.examples(store), exported) | {"at": time.time()}}  # new examples, so what Adaption has is old
                 await asyncio.to_thread(improved.unlink, missing_ok=True)
             elif action == "upload":
                 found = await asyncio.to_thread(dataset.upload, exported)
