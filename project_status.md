@@ -101,12 +101,14 @@ Each run is the **Full demo**: attacks on every hole of the shop (seven at first
 | Models | Holes patched by the AI | Honest visitors in the decoy | Duration | Price (estimate) |
 |---|---|---|---|---|
 | DeepSeek V4 Flash and V4.1 Flash on A2Agent, 4 runs | 7 of 7 each time | 0 | 102, 144, 151 and 193 s | under $0.03 a run |
-| The same with twelve holes, 1 run, stopped by its spending limit | 12 of 12 written and verified, 10 of them live | 0 | 80 s until all were ready | $0.02 |
+| The same models, twelve holes, 1 run | 12 of 12 | 0 | 168 s, all fixes ready after 65 s | $0.026 |
+| The same models, twelve holes, 1 run stopped by its spending limit | 12 of 12 written and verified, 10 of them live | 0 | 80 s until all were ready | $0.02 |
 | NVIDIA Nemotron 3 Nano on OpenRouter, free, 1 run | 6 of 7, the last one by the rule-based fix | 6, before the guard below existed | 161 s | $0 |
 
 - **The guard.** The free model took honest shoppers for attackers. Since then an accusation that comes from the AI alone moves nobody, unless the sandbox proves real damage. This was tested with a fake model that accuses everybody, but not yet live with Nemotron.
-- **The latest run** was on 25 December 2026 with the final code and the twelve holes the shop has now. All fixes were ready 80 seconds after the first attack: 12 of 12 written by the AI and verified in the sandbox, 11 of them at the first attempt.
-- **It was stopped by its own spending limit** of $0.02, after 46 calls and 65,526 tokens, when two fixes were live. The program was then started again from the saved data without any model. Eight more fixes of the AI went live as they were. The last two, for guessed and stolen passwords, had to be written again because the sign-in had just been changed, and the rules did that. All twelve attacks were then replayed against the resulting code in the sandbox: every hole is closed. A run from start to end with the models alone is still to be done for twelve holes.
+- **The latest run** was on 25 December 2026 with the final code and the twelve holes the shop has now: 47 model calls, 79,588 tokens, 168 seconds with every approval. The AI wrote all twelve fixes and wrote the two for guessed and stolen passwords again each time the sign-in had changed under them. All twelve attacks were then replayed in the sandbox against the code it had put live, and every hole is closed.
+- **Where the model struggled.** Twice it used up its tokens on reasoning about guessed passwords. The Surgeon then asked again without reasoning, and that fix passed.
+- **The run before it** was stopped by its own spending limit of $0.02 when two fixes were live. The program was started again from the saved data without any model. Eight more fixes of the AI went live as they were, the rules wrote the last two again, and every hole was closed as well.
 - **What an earlier run showed.** The AI wrote that attackers had probably received real data, although the decoy had answered them with invented data. It is now told who answered each request, and in the latest run its reports say so correctly.
 
 ## Tests
