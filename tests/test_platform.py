@@ -280,6 +280,22 @@ def through(gate, *requests):
     return asyncio.run(run())
 
 
+def test_cookies_and_headers_in_any_language_pass_unchanged(store, monkeypatch):
+    """A cookie holding Chinese text once turned every page into an error 500."""
+    seen, cookie, name = [], "pref=你好; city=Orléans".encode(), 'attachment; filename="reçu.pdf"'.encode()
+
+    def site(request):
+        seen.append(dict(request.headers.raw))
+        reply = answer()
+        reply.headers = httpx.Headers([(b"content-disposition", name)])
+        return reply
+
+    gate = gateway(store, monkeypatch, site=site)
+    reply, = through(gate, ("GET", "/", {"headers": {b"cookie": cookie, b"x-forwarded-host": "é".encode()}}))
+    assert reply.status_code == 200 and seen[0][b"cookie"] == cookie
+    assert dict(reply.headers.raw)[b"content-disposition"] == name
+
+
 def test_a_defect_in_the_checks_does_not_take_the_site_down(store, monkeypatch):
     gate = gateway(store, monkeypatch)
     monkeypatch.setattr("fearless.gateway.inspect", lambda captured: 1 / 0)

@@ -39,6 +39,28 @@ The review for real sites found defects that the demo never showed:
 - **Ways around the checks.** Padding of 8,000 letters, very deep JSON and very long comments hid an attack.
 - **Many missed and many false alarms.** Of 33 difficult attacks 21 were stopped, and 12 of 49 difficult honest texts were stopped too. Now all 57 attacks and none of the 77 honest texts in `tests/texts.py` are. The texts were chosen by us and used for tuning, so real traffic will be worse than that. Of 4,255 paragraphs of technical documentation, which were not written for this test, one is stopped by mistake.
 
+- **Visitors with cookies in other scripts were locked out.** A cookie holding Chinese or Japanese text turned every page into an error 500. Headers now reach the site as they were sent.
+
+## Detection, measured with attacks we did not choose
+
+On 25 December 2026 the regression tests of the [OWASP Core Rule Set](https://github.com/coreruleset/coreruleset) (commit `f6d2825`) were sent to the gateway over a local connection, without a model and without its memory. **The result is weak, and far below our own list of 57.**
+
+| Attacks at the rule set's basic level | Tests | Stopped | Only noticed or reported |
+|---|---|---|---|
+| SQL injection | 335 | 99 (30%) | 40 |
+| Cross-site scripting | 195 | 35 (18%) | 60 |
+| Local files | 57 | 10 (18%) | 1 |
+| Server-side requests, templates, Node.js | 124 | 12 (10%) | 10 |
+| PHP | 290 | 23 (8%) | 13 |
+| Shell commands | 459 | 20 (4%) | 24 |
+| Java | 608 | 19 (3%) | 146 |
+| Remote files | 14 | 0 | 2 |
+| **Total** | **2,082** | **218 (10%)** | **296** |
+
+- **How to read it.** Each test checks one rule of that rule set, and many hold only a fragment such as `DATABASE(` or a Java class name. Of 80 tests drawn at random, we judged 33 to be complete attacks before looking at the results: 8 were stopped, 4 noticed and 21 missed.
+- **It is no comparison.** The rule set is written to pass its own tests. Its tests of answers, web shells and session tricks are not in the table.
+- **What is missing.** Cookies and most headers are not checked at all: of 282 attacks sent there 3 were stopped. Shell commands are only known after a character such as `;`, and only common ones. Uploaded file names, Java classes, PHP functions and internal host names are hardly covered.
+
 ## Speed
 
 Measured on the development laptop, with its processor slowed down by Windows, in front of the second local site:
@@ -65,13 +87,13 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 ## Tests
 
-207 automated tests, all passing on 25 December 2026. None of them needs a key, a model or the internet.
+208 automated tests, all passing on 25 December 2026. None of them needs a key, a model or the internet.
 
 | File | Tests | What it checks |
 |---|---|---|
 | `test_detect.py` | 68 | Attacks are caught, honest text is not, no text keeps the checks busy |
 | `test_agents.py` | 48 | Agents, model client, code policy, failures of the provider |
-| `test_platform.py` | 31 | Privacy, rules, limits, accounts, alerts, upkeep |
+| `test_platform.py` | 32 | Privacy, rules, limits, accounts, alerts, upkeep |
 | `test_end_to_end.py` | 20 | The demo shop is attacked, patched and checked again, without a model |
 | `test_real_site.py` | 19 | The first days of a customer, in front of a second and completely different local site |
 | `test_sandbox.py` | 15 | Good patches pass, bad ones are refused |
@@ -82,13 +104,14 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 **For the product**
 
-1. Protect one real site with its owner's consent, in observe mode for a week, and count the false alarms.
-2. Build the Docker image and start it on a server behind HTTPS.
-3. Several sites and several customers in one installation, with separate data and billing.
-4. More than one gateway at the same time, so that an update or a crash does not interrupt a site. Until then, the site is as available as this one process.
-5. WebSockets.
-6. An outside security review before anybody pays for it.
-7. Terms, a data processing agreement and a decision about where visitors' data may be processed.
+1. Close the gaps in detection listed above. Tune on one half of the OWASP tests, measure on the other half, and keep false alarms where they are.
+2. Protect one real site with its owner's consent, in observe mode for a week, and count the false alarms.
+3. Build the Docker image and start it on a server behind HTTPS.
+4. Several sites and several customers in one installation, with separate data and billing.
+5. More than one gateway at the same time, so that an update or a crash does not interrupt a site. Until then, the site is as available as this one process.
+6. WebSockets.
+7. An outside security review before anybody pays for it.
+8. Terms, a data processing agreement and a decision about where visitors' data may be processed.
 
 **For the hackathon**
 

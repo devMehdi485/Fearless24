@@ -276,7 +276,7 @@ class Gateway:
                     ("accept-encoding", "gzip" if "gzip" in request.headers.get("accept-encoding", "") else "identity")]
         if own_site and self.live.remote and config.KEEP_HOST and host:
             headers.append(("host", host))
-        return headers
+        return [(name, value.encode("latin-1", errors="replace")) for name, value in headers]  # the same bytes the visitor sent, in any language
 
     async def _forward(self, base, request, body, address, rest=None):
         """Asks a site and returns its answer and size. Long answers and live streams pass through as they arrive."""

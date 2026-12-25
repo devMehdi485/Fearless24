@@ -139,6 +139,7 @@ visitor ──> Gateway ──────────────> real shop
 - **It is one layer, not a replacement for secure code.** Signatures and rules stop known kinds of attacks. A flaw in the logic of a site, such as a wrong price, looks like normal use.
 - **One Fearless24 protects one site**, in one process. For several sites, run several.
 - **WebSockets are not supported.** Let the proxy in front send them straight to the site.
+- **It misses many attacks.** It stopped 10% of 2,082 basic tests of the OWASP Core Rule Set, which also hold many fragments. Use it beside an established web application firewall, not in place of one. The figures are in [project_status.md](project_status.md#detection-measured-with-attacks-we-did-not-choose).
 - **It does not stop floods from many addresses.** That takes a network provider.
 - **The checks of a very long request run beside the others, not for free.** While requests of 1 MB are checked, other visitors wait a little longer.
 - **Detection of data theft and IDOR needs evidence.** The first few records an attacker reads are real. The pages after that are not.
