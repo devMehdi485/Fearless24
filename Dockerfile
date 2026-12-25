@@ -4,7 +4,7 @@ WORKDIR /srv
 COPY requirements.txt .
 RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt \
  && useradd --uid 10001 --no-create-home fearless \
- && mkdir /data && chown fearless /data
+ && mkdir /data /caddy && chown fearless /data /caddy
 COPY run.py .
 COPY fearless fearless
 COPY dashboard dashboard

@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import getpass
 import logging
+import os
 import sys
 
 
@@ -39,6 +40,7 @@ def accounts(command, name, viewer):
 
 
 if __name__ == "__main__":
+    os.umask(0o077)  # what is written here holds visitors' requests, so no other account of this server may read it
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", choices=("add-user", "remove-user", "users"))
     parser.add_argument("name", nargs="?")

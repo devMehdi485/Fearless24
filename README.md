@@ -2,13 +2,13 @@
 
 An autonomous immune system for websites. It stands in front of a site day and night, catches attacks, works out what happened, and hands you a tested fix to approve.
 
-It works in two ways:
+| | Your own site, with its repository | Your own site, address only | The included demo shop |
+|---|---|---|---|
+| What it knows | The traffic and the code | The traffic, whatever the site is written in | The shop's code |
+| A fix is | A pull request, tried in containers by attacking the project before and after | A rule in front of the site, tested on recorded traffic | A patch that goes live without downtime |
+| An attacker gets | A block page, or an invented file | The same | A decoy shop with invented customers |
 
-| | Your own site | The included demo shop |
-|---|---|---|
-| What it knows | Nothing but the traffic, whatever the site is written in | The shop's code |
-| A fix is | A rule in front of the site, tested on recorded traffic | A patch of the code, tested in a sandbox |
-| An attacker gets | A block page, or an invented file | A decoy shop with invented customers |
+What was proven, what was measured and what nobody can promise is in the [engineering audit](docs/engineering-audit.md).
 
 > The demo shop, NovaShop, is **vulnerable on purpose**. It listens on this machine only (127.0.0.1), and Fearless24 refuses to open it to a network.
 
@@ -49,32 +49,39 @@ The dashboard and every report say which engine wrote what, so rule output is ne
 
 Try it on a test copy of your site first.
 
-1. Copy `.env.example` to `.env` and set where the site is:
-   ```ini
-   PROTECT_URL=http://127.0.0.1:3000
-   SITE_NAME=My site
-   ```
-2. Start it with `python run.py` and open your site through http://127.0.0.1:8080.
-3. **Watch first.** A new site starts in **Observe** mode: every visitor reaches it, and the console at http://127.0.0.1:9000 shows what would have been stopped. Meanwhile Fearless24 learns how much people usually do on each page and what they write in each field. Leave it like this until the false alarms are dealt with, for a week for example.
-4. **Deal with false alarms.** "Mark as false alarm" lets the same wording pass from then on. "Allow this field for signed-in visitors" is for people who write about code.
-5. **Approve rules.** A rule closes one hole on one page. You only see it after it stopped the recorded attack and its disguises and let the recorded honest requests through.
-6. Switch to **Protect**. One attack is refused, a second one within ten minutes locks the visitor out for half an hour. The block page shows a reference. When a customer calls about it, look the reference up in the console and let them back in.
+1. Start with `DEMO=0` in `.env`, or keep the demo shop next to your sites. Open the console at http://127.0.0.1:9000.
+2. **Sites → Protect a site:**
+   1. *Repository.* Sign in to GitHub or paste a token, and choose one. You can also leave it out.
+   2. *Address.* Where the site is now. Fearless24 looks at it and says what it found.
+   3. *How to begin.* **Observe** lets every visitor through and shows what would have been stopped. **Protect** stops it.
+3. Send visitors to the new address. The console shows what to paste into Caddy, nginx and your DNS.
+4. **Code** shows what Fearless24 found in the repository, and what it may do there: run the project in locked containers, download its packages, show a model the lines that need a fix, open pull requests by itself. Each is a switch. Models and package servers are off at first. Opening pull requests by itself is preselected for private repositories only, because on a public one a pull request shows the weak place to everybody.
 
-### Put it on a server
+From then on:
 
-- **HTTPS** is the job of a proxy in front, such as Caddy, nginx or a load balancer. List its address in `TRUSTED_PROXIES`, otherwise all visitors look like one. The console warns you about this.
-- **Close the side door.** The site itself should accept connections from Fearless24 only, or attackers go around it.
-- **Accounts.** `python run.py add-user NAME` creates one, `--viewer` makes one that can look but not decide. Without an account the console only opens on the same computer.
-- **Docker.** Set `PROTECT_URL` in `.env`, then:
-  ```powershell
-  docker compose run --rm fearless24 python run.py add-user NAME
-  ```
-  ```powershell
-  docker compose up -d --build fearless24
-  ```
-- **Alerts.** `ALERT_WEBHOOK` sends a short message to Slack, Discord or your own address when an attack is certain, a rule waits for you, or the site is down.
+- **Live traffic** passes through the gate. Attacks stop there.
+- **The code** is read again whenever somebody pushes, at the latest ten minutes later. Suspicious places are listed with file and line.
+- **A live attack** is traced to its line. Fearless24 writes a fix, starts the project twice in containers without a network, attacks both, and compares what honest visitors see. Only then it opens a pull request. A fix that could not be tried becomes a draft and says so.
 
-All settings are explained in `.env.example`.
+**Start with Observe.** Meanwhile Fearless24 learns how much people usually do on each page and what they write in each field. "Mark as false alarm" lets the same wording pass from then on. "Allow this field for signed-in visitors" is for people who write about code. After about a week, switch to Protect: one attack is refused, a second one within ten minutes locks the visitor out for half an hour. The block page shows a reference. When a customer calls about it, look it up in the console and let them back in.
+
+**On a server** it needs HTTPS in front, accounts and a closed side door: see [docs/deployment.md](docs/deployment.md).
+
+### If your project does not start by itself
+
+Projects with FastAPI, Flask, Django, `npm start`, PHP or a Dockerfile are recognised. For others, or when a database is needed, add a file `fearless24.json`:
+
+```json
+{
+  "image": "python:3.12-slim",
+  "start": "python manage.py migrate && python manage.py runserver 127.0.0.1:8000",
+  "port": 8000,
+  "env": {"DATABASE_URL": "postgresql://postgres:test@127.0.0.1/app"},
+  "services": {"db": {"image": "postgres:17", "env": {"POSTGRES_PASSWORD": "test", "POSTGRES_DB": "app"}, "port": 5432}},
+  "requests": [{"method": "GET", "path": "/"}],
+  "test": "python -m pytest -q"
+}
+```
 
 ### What happens to your visitors' data
 
@@ -95,7 +102,7 @@ visitor ──> Gateway ──────────────> real shop
                                                         Immune memory (Qdrant)
 ```
 
-1. **Gateway.** Checks each request with signatures, approved rules, immune memory and one-minute behaviour windows. This takes about a millisecond and calls no model. Attacks it is certain about never reach the real shop. Everything else passes, and the agents look at a copy afterwards.
+1. **Gateway.** Checks each request, and each message of a live connection, with signatures, approved rules, immune memory and one-minute behaviour windows. This takes about a millisecond and calls no model. What looks like an attack waits for the sandbox, about a second, and only when it does real damage there the visitor is moved. Answers are checked as well: other people's data and password hashes do not leave.
 2. **Sentinel** (answers without reasoning, for speed) scores what the rules find odd but not conclusive.
 3. **Investigator** (reasons before it answers) reads the visitor's whole history, builds the kill chain and dismisses false alarms.
 4. **Surgeon** replaces the one vulnerable function. If the model fails three times, a rule-based code transformation takes over.
@@ -110,8 +117,11 @@ visitor ──> Gateway ──────────────> real shop
 - **The agents read text written by attackers.** So a model can raise a risk score but not lower it, cannot dismiss conclusive evidence, closes other alerts only when it is at least 75% sure, and its code must pass an allow-list, the sandbox and a human.
 - **A model's word alone moves nobody.** When only the AI finds a request suspicious, the sandbox replays it. The visitor is moved to the decoy only if that text does real damage; otherwise the incident stays under watch for a human.
 - **No Docker, no patch.** AI-written code never runs untested on the host.
-- **On a real site, likely is not enough.** A visitor is only locked out for attacks that are certain, or by a person. A rule never comes into force by itself.
-- **A defect in Fearless24 does not take your site down.** A request it cannot check passes, and the console says so.
+- **Nobody is isolated without proof.** Where the code is known, the suspicious request is first tried on a copy of the shop. Text that does nothing there passes, even if it looks terrible. On a real site a visitor is only locked out for attacks that are certain, or by a person.
+- **The victim is not the attacker.** Another website can make an honest visitor's browser send an attack, with a link or a picture. The attack is refused, the visitor is not locked out.
+- **No fix without an attack.** A patch or pull request counts as tested only when the attack worked before it, fails after it, and honest visitors see the same pages.
+- **A defect in Fearless24 does not take your site down.** A request it cannot check passes, and the console says so. `FAIL_CLOSED=1` turns that around.
+- **The log of decisions is sealed.** Each entry carries a seal over itself and the one before, so a change in the database shows.
 - **The strictest rule nobody honest has broken.** If a field only ever held numbers, the rule demands a number. If one customer is called O'Neill, it lets apostrophes through.
 
 ## Demo script (about 3 minutes)
@@ -132,34 +142,43 @@ visitor ──> Gateway ──────────────> real shop
 .venv\Scripts\python -m pytest
 ```
 
-`tests/test_real_site.py` puts Fearless24 in front of a second, completely different site and plays a customer's first days. `tests/test_end_to_end.py` attacks the demo shop, approves every patch and checks that the holes are closed and the shop still works. `tests/test_paranoid_model.py` does the same with a model that accuses everybody, and checks that no honest visitor is moved. The Redis and Qdrant tests are skipped unless those services are running.
+They need no key, no model and no internet. With Docker running they take about 20 minutes, because they start the real program, real containers and real attacks. The Redis and Qdrant tests are skipped unless those services are running.
+
+To see everything at once, honest customers, 14 kinds of attack and an AI that works for the attackers:
+
+```powershell
+.venv\Scripts\python simulator\stress.py 36 25
+```
+
+It compares every answer with the shop's own database, so it does not rely on what Fearless24 says about itself.
 
 ## Limits
 
-- **It is one layer, not a replacement for secure code.** Signatures and rules stop known kinds of attacks. A flaw in the logic of a site, such as a wrong price, looks like normal use.
-- **One Fearless24 protects one site**, in one process. For several sites, run several.
-- **WebSockets are not supported.** Let the proxy in front send them straight to the site.
-- **It misses many attacks.** It stopped 73% of 973 basic tests of the OWASP Core Rule Set that were kept unseen while its rules were written, and 62% without the many similar tests for Java. Use it beside an established web application firewall, not in place of one. The figures are in [project_status.md](project_status.md#detection-measured-with-attacks-we-did-not-choose).
+- **It is one layer, not a replacement for secure code, and not a certificate.** Nobody outside this project has tested it. Before it stands in front of money, it needs an independent penetration test.
+- **It misses attacks.** It stopped 73% of 973 basic tests of the OWASP Core Rule Set that were kept unseen while its rules were written, and 62% without the many similar tests for Java. Use it beside an established web application firewall, not in place of one. The figures are in [project_status.md](project_status.md#detection-measured-with-attacks-we-did-not-choose).
+- **A flaw in the logic of a site,** such as a wrong price, looks like normal use. So does a stolen password that is right at the first try.
 - **It does not stop floods from many addresses.** That takes a network provider.
-- **The checks of a very long request run beside the others, not for free.** While requests of 1 MB are checked, other visitors wait a little longer.
-- **Detection of data theft and IDOR needs evidence.** The first few records an attacker reads are real. The pages after that are not.
-- **A first attack the rules only find odd still reaches the shop.** The models judge it afterwards and stop the next one.
+- **One process protects one site.** While it restarts, the site cannot be reached for about five seconds, and two of them do not share what they know.
+- **The proof before isolation needs the code.** For a site that is known by its address only, nothing can be tried, so Fearless24 waits for certain signs instead.
+- **Fixes in your code:** Python is read thoroughly, JavaScript, TypeScript and PHP by pattern, other languages only for secrets. Fixes were proven in containers for Python and PHP. For Node.js they are written, but were not run here. Access checks, listings and password throttling need a model or a person, and stay behind a rule until then.
+- **The decoy shop belongs to the demo.** Attackers of your own site get a block page or an invented file.
 - **Quarantine goes by address plus browser, or by session.** Two people behind one address with identical browsers are treated as one.
-- **Patches cover five kinds of holes:** SQL injection, XSS, IDOR, missing login throttling and unrestricted listings. Path traversal, command injection and probing are trapped but not patched.
-- **Code patches are for the demo shop.** The sandbox replays attacks against a FastAPI app with NovaShop's structure. Patching another app's code means giving it a seed file and a list of normal-behaviour checks like the two in `target_app/`. Any other site gets rules.
+- **Old browsers** that send neither `Sec-Fetch-Site` nor `Referer` cannot be told from a tool.
 
 ## Layout
 
 | Path | Content |
 |---|---|
-| `fearless/gateway.py`, `capture.py`, `detect.py`, `signatures.py` | Fast path. `signatures.py` lists what attacks look like |
-| `fearless/policy.py` | Observe and protect mode, rules, exceptions, habits of a site |
-| `fearless/accounts.py`, `alerts.py`, `store.py` | Who may decide, messages, what is kept and for how long |
-| `fearless/agents.py`, `brain.py`, `llm.py` | Agents and their coordination |
-| `fearless/memory.py`, `bus.py`, `honeypot.py` | Memory, event stream, decoy |
-| `fearless/source.py`, `codemods.py`, `sandbox.py` | Finding, changing and testing code |
-| `sandbox/` | The judge that runs inside the container |
-| `dashboard/`, `fearless/console.py` | SOC interface |
-| `target_app/`, `simulator/` | Vulnerable shop and attack scenarios |
-| `Dockerfile`, `docker-compose.yml` | Fearless24 on a server, optional services |
+| `fearless/door.py`, `gateway.py`, `websocket.py`, `capture.py` | Connections, requests and live messages |
+| `fearless/detect.py`, `signatures.py`, `leaks.py` | What looks like an attack, and what an answer must not carry out |
+| `fearless/proof.py`, `sandbox.py`, `sandbox/` | Trying a request or a patch in locked containers |
+| `fearless/policy.py`, `accounts.py`, `alerts.py`, `store.py` | Modes, rules and habits; who may decide; messages; what is kept |
+| `fearless/agents.py`, `brain.py`, `llm.py`, `memory.py`, `bus.py` | Agents, their coordination, memory and event stream |
+| `fearless/honeypot.py`, `targets.py` | The decoy, and swapping versions without downtime |
+| `fearless/fleet.py` | Several sites behind one console |
+| `fearless/github.py`, `audit.py`, `repair.py`, `workshop.py`, `guardian.py` | Your repository: reading it, writing fixes, proving them, pull requests |
+| `fearless/source.py`, `codemods.py` | Patches of the demo shop |
+| `dashboard/`, `fearless/console.py` | The console |
+| `target_app/`, `simulator/` | Vulnerable shop, attack scenarios and stress run |
+| `docs/` | Deployment, engineering audit |
 | `data/`, `exports/` | Created at run time: databases; reports and patches |

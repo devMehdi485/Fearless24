@@ -1,6 +1,11 @@
 # Optional services. Fearless24 also runs without them, see .env.example.
 #   docker compose up -d redis qdrant          event stream and memory for a Fearless24 that runs on this computer
-#   docker compose up -d --build fearless24    Fearless24 itself, in front of the site in PROTECT_URL
+#   docker compose up -d --build fearless24 caddy    Fearless24 itself, with the web server Caddy in front of it
+#
+# Sites are added in the console. Caddy then gets a certificate for the domain of each and hands its visitors to
+# Fearless24. The console stays on the server itself: ssh -L 9000:127.0.0.1:9000 YOUR-SERVER
+# There is no Docker inside this container, so fixes are proposed as drafts that nobody has tried. For proven fixes
+# run Fearless24 next to Docker instead, see docs/deployment.md.
 name: fearless24
 services:
   fearless24:
@@ -12,17 +17,36 @@ services:
       QDRANT_URL: ""
       GATEWAY_HOST: 0.0.0.0
       CONSOLE_HOST: 0.0.0.0
+      SITES_HOST: 0.0.0.0
+      SITES_NAME: fearless24
+      CADDYFILE: /caddy/Caddyfile
+      TRUSTED_PROXIES: 172.31.24.2  # Caddy, and nobody else
+      DEMO: "0"
       FEARLESS_DATA: /data
       FEARLESS_EXPORTS: /data/exports
-    ports: ["8080:8080", "127.0.0.1:9000:9000"]
+    ports: ["127.0.0.1:9000:9000"]
     extra_hosts: ["host.docker.internal:host-gateway"]  # a site that runs on this computer: http://host.docker.internal:3000
-    volumes: ["fearless24:/data"]
+    volumes: ["fearless24:/data", "caddyfile:/caddy"]
+    networks: ["front"]
     read_only: true
     tmpfs: ["/tmp"]
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 1g
     restart: unless-stopped
+  caddy:
+    profiles: ["protect"]
+    image: caddy:2-alpine
+    command: ["caddy", "run", "--config", "/caddy/Caddyfile", "--adapter", "caddyfile", "--watch"]
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes: ["caddyfile:/caddy:ro", "certificates:/data"]
+    networks: {front: {ipv4_address: 172.31.24.2}}
+    depends_on: ["fearless24"]
+    cap_drop: ["ALL"]
+    cap_add: ["NET_BIND_SERVICE"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    restart: unless-stopped  # until the first site is there, it has nothing to do and tries again
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
@@ -34,7 +58,12 @@ services:
     ports: ["127.0.0.1:6333:6333"]
     volumes: ["qdrant:/qdrant/storage"]
     mem_limit: 512m
+networks:
+  front:
+    ipam: {config: [{subnet: 172.31.24.0/24}]}
 volumes:
   fearless24:
+  caddyfile:
+  certificates:
   redis:
   qdrant:

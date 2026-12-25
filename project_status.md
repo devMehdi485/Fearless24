@@ -17,6 +17,8 @@ Last updated: 25 December 2026. Setup, design and demo script are in the [README
 | Alerts by webhook | Done, tested with a stand-in; never sent to Slack or Discord |
 | Deleting old data, hiding passwords, no personal data for models | Done, tested |
 | Daily limit for model calls | Done, tested |
+| Several sites in one console, live connections (WebSockets), HTTPS, second factor, sealed log | Done, tested |
+| Reading a site's repository, tracing attacks to their line, proving fixes in containers | Done, tested for Python and PHP |
 | Docker image for a server | Written, never built |
 | Sentinel, Investigator and Surgeon agents | Done, tested, run live |
 | Decoy shop with files written by the AI and bait passwords | Done, tested, run live |
@@ -25,7 +27,7 @@ Last updated: 25 December 2026. Setup, design and demo script are in the [README
 | SOC dashboard and attack simulator (10 scenarios) | Done, run live |
 | Reports, patch files and training data as files | Done, tested |
 | Redis Streams and Qdrant server | Done, tested; the live demos used the built-in versions |
-| Pull requests on GitHub | Written, never tried on a real repository |
+| Pull requests on GitHub | Done, tested with a stand-in, never tried on a real repository |
 | Upload to Adaption | Done. On 25 December 2026 a real account received 30 examples from a live demo, and Adaption read all 30 |
 
 ## What was wrong and is fixed
@@ -103,31 +105,11 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 ## Tests
 
-250 automated tests, all passing on 25 December 2026. None of them needs a key, a model or the internet.
-
-| File | Tests | What it checks |
-|---|---|---|
-| `test_detect.py` | 109 | Attacks are caught in every part of a request, honest text is not, no text keeps the checks busy |
-| `test_agents.py` | 48 | Agents, model client, code policy, failures of the provider |
-| `test_platform.py` | 33 | Privacy, rules, limits, accounts, alerts, upkeep |
-| `test_end_to_end.py` | 20 | The demo shop is attacked, patched and checked again, without a model |
-| `test_real_site.py` | 19 | The first days of a customer, in front of a second and completely different local site |
-| `test_sandbox.py` | 15 | Good patches pass, bad ones are refused |
-| `test_services.py` | 4 | Redis and Qdrant servers |
-| `test_paranoid_model.py` | 2 | A model that accuses everybody harms no honest visitor |
+478 automated tests, see the [engineering audit](docs/engineering-audit.md#tests). It also holds the stress run with 14 kinds of attack at once, and what was not proven.
 
 ## Still open
 
-**For the product**
-
-1. Have the detection attacked by people who did not write it. The OWASP tests have now been used for tuning, so they say less from here on.
-2. Protect one real site with its owner's consent, in observe mode for a week, and count the false alarms.
-3. Build the Docker image and start it on a server behind HTTPS.
-4. Several sites and several customers in one installation, with separate data and billing.
-5. More than one gateway at the same time, so that an update or a crash does not interrupt a site. Until then, the site is as available as this one process.
-6. WebSockets.
-7. An outside security review before anybody pays for it.
-8. Terms, a data processing agreement and a decision about where visitors' data may be processed.
+**For the product:** see [Before it stands in front of a bank](docs/engineering-audit.md#before-it-stands-in-front-of-a-bank). Also billing, terms, a data processing agreement and a decision about where visitors' data may be processed.
 
 **For the hackathon**
 

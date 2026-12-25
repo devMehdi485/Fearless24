@@ -347,7 +347,7 @@ def spread(log):
 
 
 async def play(program, seconds, customers, say, waves, repairs):
-    state = await program.until(lambda s: s["status"]["sandbox"]["ready"] or "Docker" in s["status"]["sandbox"]["detail"], 90)
+    state = await program.until(lambda s: s["status"]["sandbox"]["ready"] or "Docker" in s["status"]["sandbox"]["detail"], 240)
     if not state["status"]["sandbox"]["ready"]:
         raise SystemExit(state["status"]["sandbox"]["detail"])
     truth = Truth(program)

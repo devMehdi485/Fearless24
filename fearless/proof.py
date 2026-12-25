@@ -67,23 +67,30 @@ class Prover:
             self.sharp = {tuple(map(tuple, spot[:1])) + tuple(spot[1:]) for spot in saved["sharp"]}
             self.deaf.update({tuple(map(tuple, spot[:1])) + tuple(spot[1:]): set(range(DEAF_AFTER)) for spot in saved["deaf"]})
             return
+        together = asyncio.Semaphore(3)
+
+        async def follow(entry, request, where, name, text, sinks):
+            tried = {**request, where: {**request[where], name: text}}
+            async with together:
+                answer = await sandbox.prove(self.code, {"attack_type": "sqli", "requests": [tried], "spots": [{"where": where, "name": name}], "sink_paths": sinks})
+            for kind, arrived in answer.get("reach", {}).items():
+                spot = ((entry.method, route_shape(request["path"])), where, name, kind)
+                if arrived:
+                    self.sharp.add(spot)
+                else:
+                    self.deaf.setdefault(spot, set()).add(hash(text))
+
+        trials = []
         for entry in source.handlers(self.code):
             fields, request = source.text_fields(self.code, entry)
             for where, name in fields:
                 if where not in ("query", "json"):
                     continue
-                place, sinks = (entry.method, route_shape(request["path"])), []
+                sinks = []
                 if "HTMLResponse" not in entry.source:
                     sinks = [source.fill_route(sink.route, {}) for sink in source.stored_sinks(self.code, entry)]
-                for text in TRIALS:
-                    tried = {**request, where: {**request[where], name: text}}
-                    answer = await sandbox.prove(self.code, {"attack_type": "sqli", "requests": [tried], "spots": [{"where": where, "name": name}], "sink_paths": sinks})
-                    for kind, arrived in answer.get("reach", {}).items():
-                        spot = (place, where, name, kind)
-                        if arrived:
-                            self.sharp.add(spot)
-                        else:
-                            self.deaf.setdefault(spot, set()).add(hash(text))
+                trials += [follow(entry, request, where, name, text, sinks) for text in TRIALS]
+        await asyncio.gather(*trials)
         if store:
             store.put("fields", {"version": version, "sharp": list(self.sharp), "deaf": [spot for spot, texts in self.deaf.items() if len(texts) >= DEAF_AFTER]})
 

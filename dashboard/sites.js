@@ -135,7 +135,7 @@ async function showGuide(id) {
   $("guide").hidden = false;
   $("guide").replaceChildren(el("div", { class: "card-head" }, el("h2", {}, `Send the visitors of ${site.name} here`), el("button", { class: "plain", on: () => ($("guide").hidden = true) }, "Close")),
     el("p", {}, `The gate of ${site.name} answers on port ${site.port}. Visitors are protected from the moment they arrive there instead of at the site itself.`),
-    el("ol", { class: "plain-list" }, el("li", {}, "Let a web server with a certificate hand the domain to this port. Caddy gets the certificate by itself and finds its settings in the file Caddyfile in the data folder."),
+    el("ol", { class: "plain-list" }, el("li", {}, "Let a web server with a certificate hand the domain to this port. Caddy gets the certificate by itself and finds its settings in the file that CADDYFILE names, or in the file Caddyfile in the data folder."),
       el("li", {}, "Point the domain to this machine."), el("li", {}, "Close the old address to everybody but this machine, or attackers go around.")),
     block("Caddy", guide.caddy), block("nginx", guide.nginx), block("DNS", guide.dns));
   $("guide").scrollIntoView({ block: "nearest" });

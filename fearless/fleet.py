@@ -207,9 +207,10 @@ class Fleet:
         """For the web server Caddy, which gets the certificates by itself and reads this file again whenever it changes."""
         blocks = [f"{child.site['domain']} {{\n\treverse_proxy {config.SITES_NAME}:{child.site['port']}\n}}\n" for child in self.children.values() if child.site["domain"]]
         head = "# Written by Fearless24 whenever a site is added. Changes made here are lost.\n"
-        temporary = config.DATA / "Caddyfile.new"
+        temporary = config.CADDYFILE.with_name(config.CADDYFILE.name + ".new")
         temporary.write_text(head + "\n" + "\n".join(blocks), encoding="utf-8", newline="\n")
-        os.replace(temporary, config.DATA / "Caddyfile")
+        temporary.chmod(0o644)  # unlike everything else in here, it is meant for another program
+        os.replace(temporary, config.CADDYFILE)
 
     def public(self):
         return [child.public() for child in self.children.values()]

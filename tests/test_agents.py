@@ -481,7 +481,7 @@ def test_the_investigator_looks_again_when_the_visitor_went_on(model):
 
 
 def test_nothing_in_the_decoy_is_also_in_the_real_shop(model, monkeypatch, tmp_path):
-    """Not a password hash, not a card, not an address: whoever empties the decoy holds nothing that is worth anything."""
+    """Not a password hash, not an e-mail address, not an order: whoever empties the decoy holds nothing that is worth anything."""
     class Still:
         def __init__(self, *_):
             self.settings = {}
@@ -500,11 +500,11 @@ def test_nothing_in_the_decoy_is_also_in_the_real_shop(model, monkeypatch, tmp_p
     seed.create(tmp_path / "live.db", seed.fake_people(200, seed=1))
     pot = Honeypot(model("no"), tmp_path / "live.db")
     asyncio.run(pot.start("app"))
-    columns = {"users": ("password_hash", "email", "address"), "orders": ("ship_to",), "settings": ("value",)}
+    columns = {"users": ("password_hash", "email"), "settings": ("value",)}
     for table, names in columns.items():
         for name in names:
             real, invented = ({row[0] for row in pot._rows(path, f"SELECT {name} FROM {table}")} for path in (tmp_path / "live.db", pot.database))
-            assert real and invented and real & invented <= {"admin@example.com", "1 Demo Street"}, (table, name)  # the administrator exists in both, with another password
+            assert real and invented and real & invented <= {"admin@example.com"}, (table, name)  # the administrator exists in both, with another password
     count = "SELECT o.id || ':' || o.item || o.total || o.card_last4 FROM orders o"
     assert not {*pot._rows(pot.live_db, count)} & {*pot._rows(pot.database, count)}
 

@@ -49,6 +49,7 @@ DEMO = _int("DEMO", 1)  # 0: without PROTECT_URL there is no demo shop, only the
 SITES_HOST = _get("SITES_HOST", GATEWAY_HOST)
 SITES_FROM_PORT = _int("SITES_FROM_PORT", 8081)
 SITES_NAME = _get("SITES_NAME", "127.0.0.1")  # under which name the web server in front reaches those ports
+CADDYFILE = Path(_get("CADDYFILE", DATA / "Caddyfile"))  # written for the web server Caddy whenever a site is added
 CHILD_KEY = _get("CHILD_KEY")  # set by the fleet for the process of one site. Its console answers to nobody else
 
 # Peers allowed to state the visitor's address in X-Forwarded-For: addresses or networks such as 10.0.0.0/8.

@@ -203,7 +203,7 @@ async def serve():
         + [(build(system), config.CONSOLE_HOST, config.CONSOLE_PORT, "h11", "none", {} if config.CONSOLE_HOST in ("127.0.0.1", "::1", "localhost") else encrypted)]
     ]
     if config.PROTECT_URL or config.DEMO:
-        print(f"\n  {config.SITE_NAME}, protected:  http://{config.GATEWAY_HOST}:{config.GATEWAY_PORT}")
+        print(f"\n  {config.SITE_NAME}, protected:  {'https' if encrypted else 'http'}://{config.GATEWAY_HOST}:{config.GATEWAY_PORT}")
     print(f"  SOC dashboard:       http://{config.CONSOLE_HOST}:{config.CONSOLE_PORT}\n")
     if config.PROTECT_URL:
         print(f"  Real site:        {config.PROTECT_URL}\n  Mode:             {system.policy.mode}")
