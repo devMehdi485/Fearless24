@@ -102,12 +102,22 @@ PROOF_SECONDS = _int("PROOF_SECONDS", 8)  # how long a request that looks like a
 WARM_SANDBOXES = _int("WARM_SANDBOXES", 2)  # containers that stand ready, so that a verdict takes about a second
 DRAIN_SECONDS = _int("DRAIN_SECONDS", 60)  # how long an old version may finish its requests after a deployment
 UPKEEP_SECONDS = _int("UPKEEP_SECONDS", 60)
+AUTOPILOT = _int("AUTOPILOT", 0)  # 1: proven patches and rules go live by themselves, until somebody switches in the console
 RETENTION_DAYS = _int("RETENTION_DAYS", 30)  # closed incidents, statistics and the decoy's log
 
-# Pull requests are optional: owner/name plus a token that can write to it.
+# The site's code on GitHub: owner/name, and a token that may read it and open pull requests.
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "").strip()
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_BASE = os.environ.get("GITHUB_BASE") or "main"
-GITHUB_FILE = os.environ.get("GITHUB_FILE") or "target_app/app.py"
+GITHUB_FILE = os.environ.get("GITHUB_FILE") or "target_app/app.py"  # where the demo shop's code is in that repository
+GITHUB_CLIENT_ID = os.environ.get("GITHUB_CLIENT_ID", "").strip()  # of an OAuth app, for signing in without copying a token
+GITHUB_API = os.environ.get("GITHUB_API") or "https://api.github.com"
+GITHUB_WEB = os.environ.get("GITHUB_WEB") or "https://github.com"
+AUDIT_MINUTES = _int("AUDIT_MINUTES", 10)  # how often the repository is looked at for new commits
+OPEN_PULL_REQUESTS = _int("OPEN_PULL_REQUESTS", 0)  # 1: a tested fix for a live attack becomes a pull request by itself
+RUN_CODE = _int("RUN_CODE", 1)  # the project may be run in locked containers, to test fixes
+BUILD_CODE = _int("BUILD_CODE", 0)  # its packages may be downloaded for that
+MODELS_SEE_CODE = _int("MODELS_SEE_CODE", 0)  # the models' provider may be shown the few lines that need a fix
+CHECK_PACKAGES = _int("CHECK_PACKAGES", 0)  # names and versions of its packages may be looked up at osv.dev
 
 ADAPTION_API_KEY = os.environ.get("ADAPTION_API_KEY", "").strip()

@@ -34,6 +34,7 @@ class Brain:
         self.cleared = set()  # shapes the Investigator found harmless
         self.clean_seen = 0
         self.deploying = asyncio.Lock()
+        self.guardian = None  # looks after the site's repository, see guardian.py
         self.news = lambda incident, what: None  # told about what a person should know, see alerts.py
 
     @property
@@ -331,7 +332,10 @@ class Brain:
     async def _operate(self, incident):
         note = lambda text: self.store.save(incident, text, "Surgeon")
         if self.remote:
+            if self.guardian and self.guardian.connection and not incident.get("code_fix"):
+                self._spawn(self._mend_the_code(incident))
             await self._write_rule(incident, note)
+            await self._autopilot(incident)
             return
         code = self.live.source
         plan = self.plan(incident, code)
@@ -344,12 +348,34 @@ class Brain:
         if result["status"] == "ready":
             incident["patch"] = {**result, "case": plan["case"]}
             incident["status"] = "patch_ready"
-            note(f"Patch verified on attempt {result['attempts']}. Waiting for a human to approve it.")
-            self.news(incident, "decision")
+            alone = self.policy is not None and self.policy.autopilot
+            note(f"Patch verified on attempt {result['attempts']}. " + ("The autopilot puts it live." if alone else "Waiting for a human to approve it."))
+            if not alone:
+                self.news(incident, "decision")
         else:
             incident["status"] = {"not_vulnerable": "contained", "unverified": "needs_attention", "failed": "needs_attention"}[result["status"]]
             note(result["reason"])
         reports.export(incident)
+        await self._autopilot(incident)
+
+    async def _autopilot(self, incident):
+        """Puts a proven fix live without a person, where somebody decided that this is what they want."""
+        if self.policy is None or not self.policy.autopilot or incident["status"] != "patch_ready":
+            return
+        if incident["patch"].get("thin"):
+            self.store.save(incident, "Too few honest requests are known here to put this rule live without a person", "Autopilot")
+            return
+        try:
+            await self.approve(incident["id"], "Autopilot")
+        except Conflict as error:  # the fix is written again on top of the other one, and comes back here
+            self.store.save(incident, str(error), "Autopilot")
+
+    async def _mend_the_code(self, incident):
+        """The rule in front of the site is quick. The hole itself is closed in the repository."""
+        incident["code_fix"] = "looking"
+        fix = await self.guardian.respond(incident, lambda text: self.store.save(incident, text, "Guardian"))
+        incident["code_fix"] = fix["id"] if fix else "none"
+        self.store.save(incident)
 
     async def _write_rule(self, incident, note):
         """The site's code is out of reach, so the hole is closed in front of it."""
@@ -358,14 +384,16 @@ class Brain:
         if "rule" in result:
             rule = result["rule"]
             incident["patch"] = {
-                "kind": "rule", "rule": rule, "engine": "rules", "attempts": 1, "steps": result["steps"], "damage": NAMES[incident["attack_type"]],
+                "kind": "rule", "rule": rule, "thin": bool(result["thin"]), "engine": "rules", "attempts": 1, "steps": result["steps"], "damage": NAMES[incident["attack_type"]],
                 "explanation": f"New rule: {rule['title']}." + (f" Only {result['honest']} honest requests of this page are known so far, so watch its hits."
                                                                  if result["thin"] else ""),
                 "diff": json.dumps({key: rule[key] for key in ("id", "kind", "title", "method", "route", "where", "name", "allow", "most") if rule.get(key)}, indent=2),
             }
             incident["status"] = "patch_ready"
-            note("Rule verified. Waiting for a human to approve it.")
-            self.news(incident, "decision")
+            alone = self.policy.autopilot and not result["thin"]
+            note("Rule verified. " + ("The autopilot puts it in force." if alone else "Waiting for a human to approve it."))
+            if not alone:
+                self.news(incident, "decision")
         else:
             incident["status"] = "needs_attention"
             note(result["reason"])

@@ -488,27 +488,20 @@ def test_a_full_queue_drops_the_oldest_event():
 
 
 def test_pull_request_holds_only_this_fix(monkeypatch):
-    import base64
+    from fake_github import TOKEN, FakeGitHub
 
-    monkeypatch.setattr(config, "GITHUB_REPO", "owner/shop")
-    monkeypatch.setattr(config, "GITHUB_TOKEN", "test-token")
-    theirs, calls = APP.replace("NovaShop: the", "Our shop: the"), []
-
-    def github(request):
-        calls.append((request.method, request.url.path))
-        body = json.loads(request.content) if request.content else {}
-        if "git/ref/" in request.url.path:
-            return httpx.Response(200, json={"object": {"sha": "abc"}})
-        if request.method == "GET":
-            return httpx.Response(200, json={"sha": "def", "content": base64.b64encode(theirs.encode()).decode()})
-        if request.method == "PUT":
-            github.pushed = base64.b64decode(body["content"]).decode()
-        return httpx.Response(201, json={"html_url": "https://github.com/owner/shop/pull/1"})
-
-    patch = {"handler": "products", "imports": "", "helpers": "", "function": GOOD, "damage": "rows leaked", "explanation": "Fix.", "engine": "codemod", "steps": []}
-    url = asyncio.run(reports.open_pull_request({**INCIDENT, "patch": patch}, transport=httpx.MockTransport(github)))
-    assert url.endswith("/pull/1") and calls[-1] == ("POST", "/repos/owner/shop/pulls")
-    assert github.pushed == source.splice(theirs, "products", function=GOOD) and "Our shop" in github.pushed
+    theirs = APP.replace("NovaShop: the", "Our shop: the")
+    github = FakeGitHub(shop={"target_app/app.py": theirs, "README.md": "Our shop"})
+    monkeypatch.setattr(config, "GITHUB_API", github.url)
+    try:
+        patch = {"handler": "products", "imports": "", "helpers": "", "function": GOOD, "damage": "rows leaked", "explanation": "Fix.", "engine": "codemod", "steps": []}
+        url = asyncio.run(reports.open_pull_request({**INCIDENT, "patch": patch}, connection={"name": "owner/shop", "branch": "main"}, token=TOKEN))
+        pull = github.pulls["owner/shop"][0]
+        proposed = github.files(github.refs["owner/shop"][pull["head"]])
+    finally:
+        github.stop()
+    assert url.endswith("/pull/1") and pull["base"] == "main" and github.files(github.refs["owner/shop"]["main"])["target_app/app.py"] == theirs
+    assert proposed == {"README.md": "Our shop", "target_app/app.py": source.splice(theirs, "products", function=GOOD)} and "Our shop: the" in proposed["target_app/app.py"]
 
 
 @pytest.fixture

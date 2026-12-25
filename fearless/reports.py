@@ -2,10 +2,9 @@
 import json
 import time
 
-import httpx
-
 from . import config, source
 from .agents import NAMES
+from .github import GitHub, GitHubError
 from .honeypot import TECHNIQUES
 
 
@@ -113,33 +112,24 @@ class PullRequestError(Exception):
     pass
 
 
-async def open_pull_request(incident, transport=None):
-    """Creates a branch with the patched file and opens a pull request. Never merges."""
-    if not (config.GITHUB_REPO and config.GITHUB_TOKEN):
-        raise PullRequestError("Set GITHUB_REPO and GITHUB_TOKEN in .env first")
-    import base64
-
+async def open_pull_request(incident, transport=None, connection=None, token=None):
+    """Proposes the patch of the demo shop. Opens a branch and a pull request, and never merges."""
+    repo, base, token = (connection or {}).get("name") or config.GITHUB_REPO, (connection or {}).get("branch") or config.GITHUB_BASE, token or config.GITHUB_TOKEN
+    if not (repo and token):
+        raise PullRequestError("Connect a repository first, or set GITHUB_REPO and GITHUB_TOKEN in .env")
     title, body = pull_request(incident)
-    branch = f"fearless24/{incident['id'].lower()}-{int(time.time())}"
-    headers = {"Authorization": f"Bearer {config.GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
-    async with httpx.AsyncClient(base_url=f"https://api.github.com/repos/{config.GITHUB_REPO}/", headers=headers, timeout=20, transport=transport) as http:
-
-        async def call(method, path, **options):
-            reply = await http.request(method, path, **options)
-            if reply.status_code >= 300:
-                raise PullRequestError(f"GitHub answered {reply.status_code} to {method} {path}: {reply.text[:200]}")
-            return reply.json()
-
-        base = await call("GET", f"git/ref/heads/{config.GITHUB_BASE}")
-        current = await call("GET", f"contents/{config.GITHUB_FILE}", params={"ref": config.GITHUB_BASE})
-        # Applied to the file as it is in the repository, so only this fix ends up in the request.
-        patch, theirs = incident["patch"], base64.b64decode(current["content"]).decode()
+    async with GitHub(token, transport=transport) as github:
         try:
+            head = await github.head(repo, base)
+            theirs = (await github.files(repo, head)).get(config.GITHUB_FILE)
+            if theirs is None:
+                raise PullRequestError(f"{repo} has no file {config.GITHUB_FILE}")
+            # Applied to the file as it is in the repository, so only this fix ends up in the request.
+            patch = incident["patch"]
             patched = source.splice(theirs, patch["handler"], patch["imports"], patch["helpers"], patch["function"])
+            opened = await github.propose(repo, base, f"fearless24/{incident['id'].lower()}-{int(time.time())}", {config.GITHUB_FILE: patched}, title, body, head)
         except source.PatchRejected as error:
             raise PullRequestError(f"The patch does not fit the file on GitHub: {error}") from error
-        content = base64.b64encode(patched.encode()).decode()
-        await call("POST", "git/refs", json={"ref": f"refs/heads/{branch}", "sha": base["object"]["sha"]})
-        await call("PUT", f"contents/{config.GITHUB_FILE}", json={"message": title, "content": content, "sha": current["sha"], "branch": branch})
-        opened = await call("POST", "pulls", json={"title": title, "body": body, "head": branch, "base": config.GITHUB_BASE})
-    return opened["html_url"]
+        except GitHubError as error:
+            raise PullRequestError(str(error)) from error
+    return opened["url"]

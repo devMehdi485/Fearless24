@@ -240,13 +240,13 @@ def fix_command_injection(source):
         shell = "-c" in words or any(item.arg == "shell" and ast.unparse(item.value) == "True" for item in call.keywords) or ast.unparse(call.func) in ("os.system", "os.popen")
         for command in call.args if shell else ():
             if isinstance(command, ast.JoinedStr) and _from_visitor(command, given):
-                edits.append((at(command.lineno, command.col_offset), at(command.end_lineno, command.end_col_offset), quoted_command(command, given)))
+                edits.append((at(command.lineno, command.col_offset), at(command.end_lineno, command.end_col_offset), quoted_command(command, lambda value: _from_visitor(value, given))))
     if not edits:
         raise NoFix("no shell command built from what the visitor sent")
     return {"imports": "import shlex", "function": _edit(source, edits), "explanation": "Quote what the visitor sent, so that the shell reads it as one word."}
 
 
-def quoted_command(command, given):
+def quoted_command(command, theirs):
     """The f-string of a shell command as a sum of strings, with every word that holds the visitor's text quoted as a whole."""
     template, values = "", []
     for part in command.values:
@@ -264,7 +264,7 @@ def quoted_command(command, given):
     parts, last = [], 0
     for word in re.finditer(r"\"[^\"]*\"|'[^']*'|[^\s\"']+", template):
         inside = [values[int(number)] for number in re.findall(r"\0(\d+)\0", word[0])]
-        if any(_from_visitor(value, given) for value in inside):
+        if any(theirs(value) for value in inside):
             text = word[0][1:-1] if word[0][0] in "\"'" else word[0]
             parts += [f_string(template[last:word.start()])] if word.start() > last else []
             parts.append(f"shlex.quote({f_string(text)})")

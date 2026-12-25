@@ -1,5 +1,6 @@
 """Wires all layers together and owns their life cycle."""
 import asyncio
+import hashlib
 import logging
 import shutil
 import sys
@@ -10,11 +11,12 @@ import uvicorn
 from target_app import seed
 
 from . import bus as event_bus
-from . import config, sandbox
+from . import config, sandbox, source
 from .accounts import Accounts
 from .alerts import Alerts
 from .brain import Brain
 from .gateway import Gateway
+from .guardian import Guardian
 from .honeypot import Honeypot
 from .llm import ModelClient
 from .memory import ImmuneMemory
@@ -25,6 +27,10 @@ from .targets import LiveApp, RemoteSite
 
 log = logging.getLogger("fearless")
 ORIGINAL = config.ROOT / "target_app" / "app.py"
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 class System:
@@ -57,21 +63,42 @@ class System:
         self.gateway = Gateway(self.live, self.honeypot, self.memory, self.bus, self.policy, self.prover)
         self.brain = Brain(self.live, self.gateway, self.memory, self.store, self.llm, self.policy)
         self.brain.news = self.alerts.incident
+        local = None if self.live.remote else lambda: {config.GITHUB_FILE: self.live.source}
+        self.guardian = self.brain.guardian = Guardian(self.store, self.llm, self.alerts, self.store.history, local)
         self.background = [asyncio.create_task(item) for item in (
-            self.bus.consume(self._consume), self._watch_sandbox(), self.honeypot.invent_people(), self.alerts.run(), self._upkeep())]
+            self.bus.consume(self._consume), self._watch_sandbox(), self.honeypot.invent_people(), self.alerts.run(), self._upkeep(), self.guardian.run())]
         self.brain.resume()
         return self
 
     def _demo_shop(self):
-        if not self.live_db.exists():
+        if not self.live_db.exists() or seed.outdated(self.live_db):  # a newer shop has new tables, and its people are invented anyway
             seed.create(self.live_db, seed.fake_people(200, seed=1))
         # Approved patches survive a restart. The original in target_app/ is never modified.
-        deployed = config.DATA / "deployed_app.py"
-        original = ORIGINAL.read_text(encoding="utf-8")
-        self.live = LiveApp(deployed.read_text(encoding="utf-8") if deployed.exists() else original, self.live_db, seed.files("nova-supplier-demo"))
-        if deployed.exists():  # count on from where the last run stopped
-            self.live.version += sum(item["status"] == "patched" for item in self.store.incidents.values())
+        original, deployed = ORIGINAL.read_text(encoding="utf-8"), config.DATA / "deployed_app.py"
+        patched = [item for item in self.store.incidents.values() if item["status"] == "patched" and (item.get("patch") or {}).get("handler")]
+        code = original
+        if deployed.exists():
+            code = deployed.read_text(encoding="utf-8")
+            if self.store.get("shop_version") not in (None, digest(original)) or not {item.name for item in source.handlers(original)} <= {item.name for item in source.handlers(code)}:
+                code = self._carry_over(original, patched)
+                deployed.write_text(code, encoding="utf-8")
+        self.store.put("shop_version", digest(original))
+        self.live = LiveApp(code, self.live_db, seed.files("nova-supplier-demo"))
+        self.live.version += len(patched) if deployed.exists() else 0  # count on from where the last run stopped
         return original
+
+    def _carry_over(self, code, patched):
+        """The shop itself was updated. Every patch that still fits goes on top of the new code, the others are written again."""
+        for incident in patched:
+            patch, handler = incident["patch"], source.handler_named(code, incident["patch"]["handler"])
+            try:
+                if handler is None or handler.source != patch["base_function"]:
+                    raise source.PatchRejected("the function changed")
+                code = source.splice(code, patch["handler"], patch["imports"], patch["helpers"], patch["function"])
+            except source.PatchRejected as error:
+                incident["status"] = "patching"
+                self.store.save(incident, f"The shop was updated and this patch no longer fits: {error}. It is written again.", "System")
+        return code
 
     async def _upkeep(self):
         """Once a minute: write statistics and habits, watch whether the site answers, delete what is too old."""
@@ -140,6 +167,7 @@ class System:
             task.cancel()
         await asyncio.gather(*self.background, return_exceptions=True)
         await self.brain.close()
+        await self.guardian.close()
         await self.bus.close()
         await sandbox.judges().close()
         await asyncio.gather(self.live.stop(), self.honeypot.stop())

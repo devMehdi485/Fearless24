@@ -5,6 +5,7 @@ AI-generated fake people) and the throwaway sandbox (filled with canaries).
 """
 import hashlib
 import random
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -122,6 +123,16 @@ def create(path, people, marker="", products=PRODUCTS, users=DEMO_USERS, seed=24
     conn.commit()
     conn.close()
     return path
+
+
+def outdated(path):
+    """Whether a database comes from an older shop, without a table this one needs."""
+    conn = sqlite3.connect(path)
+    try:
+        there = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    finally:
+        conn.close()
+    return not set(re.findall(r"CREATE TABLE (?:IF NOT EXISTS )?(\w+)", SCHEMA)) <= there
 
 
 if __name__ == "__main__":

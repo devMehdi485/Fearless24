@@ -92,6 +92,7 @@ class Policy:
         self.store = store
         mode = store.get("mode", config.START_MODE)
         self.mode = mode if mode in MODES else "observe"
+        self.autopilot = bool(store.get("autopilot", config.AUTOPILOT))
         self.rules = store.get("rules", [])
         self.habits = Habits(store.get("habits"))
         self.saved_hits = sum(rule["hits"] for rule in self.rules)
@@ -106,6 +107,12 @@ class Policy:
         self.mode = mode
         self.store.put("mode", mode)
         self.store.audit(who, f"switched to {mode} mode")
+
+    def steer(self, alone, who):
+        """Whether a proven fix goes live by itself or waits for a person."""
+        self.autopilot = bool(alone)
+        self.store.put("autopilot", self.autopilot)
+        self.store.audit(who, "switched the autopilot on: proven fixes go live by themselves" if alone else "switched the autopilot off: every fix waits for a person")
 
     def learn(self, kind, route, peak):
         """Called with the busiest minute of a visitor. While protecting, only what stayed inside the limits counts."""

@@ -39,7 +39,7 @@ class SandboxUnavailable(Exception):
 
 def image_tag():
     digest = hashlib.sha256()
-    for name in ("Dockerfile", "runner.py"):
+    for name in ("Dockerfile", "runner.py", "visitor.py"):
         digest.update((SANDBOX_DIR / name).read_bytes().replace(b"\r\n", b"\n"))
     return f"fearless24-sandbox:{digest.hexdigest()[:12]}"
 

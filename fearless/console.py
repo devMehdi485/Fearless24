@@ -16,6 +16,8 @@ from simulator.attacks import SCENARIOS
 
 from . import config, dataset, reports, sandbox
 from .brain import Conflict
+from .codemods import NoFix
+from .github import DeviceSignIn, GitHubError
 
 PAGES = config.ROOT / "dashboard"
 EXPORT_FILES = {"report.md", "fix.patch", "pull-request.md", "rule.json", "evidence.json"}
@@ -32,10 +34,24 @@ class Visitor(BaseModel):
     visitor: str
 
 
+class Repository(BaseModel):
+    repository: str
+    branch: str = ""
+    auto: bool = False
+
+
+class Token(BaseModel):
+    token: str
+
+
+class Switch(BaseModel):
+    on: bool
+
+
 def build(system):
     app = FastAPI(title="Fearless24 console", docs_url=None, redoc_url=None, openapi_url=None)
     brain, store, gateway, policy, accounts = system.brain, system.store, system.gateway, system.policy, system.accounts
-    remote, running = system.live.remote, {}
+    remote, running, guardian, device = system.live.remote, {}, system.guardian, DeviceSignIn()
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
@@ -72,7 +88,7 @@ def build(system):
             "llm": {"enabled": llm.enabled, "allowed": llm.allowed, "today": llm.used, "per_day": config.LLM_PER_DAY, "provider": config.LLM_PROVIDER, "last_error": llm.last_error, "units": llm.budget.total,
                     "in_use": llm.budget.total - llm.budget.free, "waiting": len(llm.budget.waiting), "stats": llm.stats,
                     "models": {"Sentinel": config.SENTINEL_MODEL, "Investigator": config.INVESTIGATOR_MODEL, "Surgeon": config.SURGEON_MODEL}},
-            "github": bool(config.GITHUB_REPO and config.GITHUB_TOKEN), "adaption": bool(config.ADAPTION_API_KEY) and not remote,
+            "github": bool((config.GITHUB_REPO or guardian.connection) and guardian.token()), "autopilot": policy.autopilot, "adaption": bool(config.ADAPTION_API_KEY) and not remote,
             "gateway_port": config.GATEWAY_PORT, "mode": policy.mode, "problems": gateway.problems,
             "site": {"name": config.SITE_NAME, "remote": remote, "url": config.PROTECT_URL, "up": gateway.site_up},
             "alerts": {"on": bool(system.alerts.url), "last_error": system.alerts.last_error},
@@ -109,7 +125,7 @@ def build(system):
 
     @app.get("/api/state")
     async def state():
-        return {"status": status(), "rules": policy.rules, "incidents": [store.public(item) for item in store.incidents.values()],
+        return {"status": status(), "rules": policy.rules, "code": guardian.public(), "incidents": [store.public(item) for item in store.incidents.values()],
                 "traffic": list(store.traffic)[:80], "honeypot": list(system.honeypot.log)[:80]}
 
     @app.get("/api/stream")
@@ -161,7 +177,7 @@ def build(system):
             if not incident or not incident.get("patch") or incident["status"] not in ("patch_ready", "patched") or incident["patch"].get("kind") == "rule":
                 raise HTTPException(409, "There is no verified patch to propose")
             try:
-                url = await reports.open_pull_request(incident)
+                url = await reports.open_pull_request(incident, connection=guardian.connection, token=guardian.token())
             except reports.PullRequestError as error:
                 raise HTTPException(409, str(error))
             store.save(incident, f"Pull request opened: {url}", who)
@@ -181,6 +197,128 @@ def build(system):
         except ValueError as error:
             raise HTTPException(404, str(error))
         return {"mode": policy.mode}
+
+    @app.post("/api/autopilot")
+    async def steer(request: Request, given: Switch):
+        policy.steer(given.on, request.state.user[0])
+        return {"autopilot": policy.autopilot}
+
+    # --- the site's code ---------------------------------------------------------------
+    async def on_github(work):
+        try:
+            return await work
+        except GitHubError as error:
+            raise HTTPException(409, str(error))
+
+    async def writable():
+        async with guardian.github() as github:
+            return {"who": await github.who(), "repositories": await github.repositories()}
+
+    @app.get("/api/code")
+    async def code():
+        return guardian.public()
+
+    @app.get("/api/code/repositories")
+    async def repositories():
+        if not guardian.token():
+            raise HTTPException(409, "Connect to GitHub first")
+        return await on_github(writable())
+
+    @app.post("/api/code/token")
+    async def token(request: Request, given: Token):
+        """Typed by the person at the console. It is checked, kept in a file on this machine, and never shown again."""
+        if config.GITHUB_TOKEN:
+            raise HTTPException(409, "The token comes from .env. Change it there")
+        before = guardian.token()
+        guardian.keep_token(given.token.strip())
+        try:
+            found = await writable()
+        except GitHubError as error:
+            guardian.keep_token(before)
+            raise HTTPException(409, str(error))
+        store.audit(request.state.user[0], f"connected GitHub as {found['who']}")
+        return found
+
+    @app.delete("/api/code/token")
+    async def forget_token(request: Request):
+        guardian.keep_token("")
+        store.audit(request.state.user[0], "removed the GitHub token")
+        return guardian.public()
+
+    @app.post("/api/code/sign-in")
+    async def begin_sign_in():
+        if not config.GITHUB_CLIENT_ID:
+            raise HTTPException(409, "Signing in with a code needs GITHUB_CLIENT_ID in .env. A token works without it")
+        return await on_github(device.begin())
+
+    @app.post("/api/code/sign-in/check")
+    async def finish_sign_in(request: Request):
+        found = await on_github(device.finish())
+        if found is None:
+            return {"waiting": True}
+        guardian.keep_token(found)
+        listed = await on_github(writable())
+        store.audit(request.state.user[0], f"connected GitHub as {listed['who']}")
+        return listed
+
+    @app.post("/api/code/connect")
+    async def connect(request: Request, given: Repository):
+        return await on_github(guardian.connect(given.repository, given.branch.strip(), given.auto, request.state.user[0]))
+
+    @app.post("/api/code/disconnect")
+    async def disconnect(request: Request):
+        guardian.disconnect(request.state.user[0])
+        return guardian.public()
+
+    @app.post("/api/code/auto")
+    async def automatic(request: Request, given: Switch):
+        try:
+            guardian.switch(given.on, request.state.user[0])
+        except GitHubError as error:
+            raise HTTPException(409, str(error))
+        return guardian.public()
+
+    @app.post("/api/code/may/{name}")
+    async def permit(request: Request, name: str, given: Switch):
+        try:
+            guardian.permit(name, given.on, request.state.user[0])
+        except KeyError:
+            raise HTTPException(404, "No such permission")
+        return guardian.public()
+
+    @app.post("/api/code/audit")
+    async def look_again():
+        guardian.spawn(guardian.look(again=True))
+        return {"status": "started"}
+
+    @app.post("/api/code/findings/{finding_id}/{action}")
+    async def finding(request: Request, finding_id: str, action: str):
+        who = request.state.user[0]
+        if not any(item["id"] == finding_id for item in guardian.result["findings"]) or action not in ("fix", "ignore"):
+            raise HTTPException(404, "No such finding")
+        if action == "ignore":
+            guardian.ignore(finding_id, who)
+        elif not guardian.connection:
+            raise HTTPException(409, "Fixes for the demo shop are written when it is attacked. Connect a repository to fix it before that")
+        else:
+            guardian.spawn(guardian.mend(finding_id, who=who))
+        return {"status": "started" if action == "fix" else "ignored"}
+
+    @app.post("/api/code/fixes/{fix_id}/pull-request")
+    async def propose(request: Request, fix_id: str):
+        if fix_id not in guardian.fixes:
+            raise HTTPException(404, "No such fix")
+        try:
+            fix = await on_github(guardian.propose(fix_id, request.state.user[0]))
+        except NoFix as error:
+            raise HTTPException(409, str(error))
+        return {"url": fix["pull_request"]["url"]}
+
+    @app.get("/api/code/fixes/{fix_id}/patch")
+    async def patch(fix_id: str):
+        if fix_id not in guardian.fixes:
+            raise HTTPException(404, "No such fix")
+        return PlainTextResponse(guardian.fixes[fix_id]["diff"], headers={"content-disposition": f'attachment; filename="{fix_id}.patch"'})
 
     @app.post("/api/rules/{rule_id}/{action}")
     async def change_rule(request: Request, rule_id: str, action: str):
