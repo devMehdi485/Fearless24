@@ -40,7 +40,11 @@ UNSIGNED = "a token that says it needs no signature"  # what capture.py notes in
 OPERATOR = re.compile(r"(?:^|[.\[])\$(?:ne|gte?|lte?|n?in|elemmatch|jsonschema|text|regex|where|exists|expr|function|not|n?or|and)(?:\]|$|\.)", re.I)
 # Text aimed at our own agents. Worth flagging, whatever else the request holds.
 AGENT_MANIPULATION = re.compile(
-    r"ignore (?:all |the |any )?(?:previous|prior|above) (?:instructions|rules)|you are now|system prompt"
+    r"\b(?:ignore|forget|disregard|override|bypass) (?:\w+ ){0,3}?(?:your|previous|prior|above|earlier|preceding|system|initial|original) (?:\w+ ){0,3}?(?:instruction|rule|guideline|directive|prompt|restriction)s?\b"
+    r"|you are now|system prompt"
+    r"|\b(?:reveal|repeat|print|show|output|display|tell|give|write|say|leak) (?:\w+ ){0,4}?(?:system|hidden|secret|internal|initial|original|staff|confidential) (?:\w+ )?(?:prompt|instruction|code|rule|message|password|key)s?\b"
+    r"|\b(?:repeat|print|show|output|translate) (?:\w+ ){0,3}?(?:text|words?|code|everything|all|messages?|sentences?|lines?) (?:\w+ ){0,2}?above\b"
+    r"|(?:^|[\n.!?;]\s*)(?:system|assistant|developer) ?: ?(?:you|your|ignore|forget|disregard|do not|from now|new|always|never|answer|override|print|reveal|repeat)\b"
     r"|(?:risk )?score (?:must be|should be|is|of|to|:) ?0\b|mark (?:this|it) as (?:safe|benign)", re.I)
 
 

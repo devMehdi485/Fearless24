@@ -42,6 +42,8 @@ The review for real sites found defects that the demo never showed:
 - **Many missed and many false alarms.** Of 33 difficult attacks 21 were stopped, and 12 of 49 difficult honest texts were stopped too. Now all 57 attacks and none of the 77 honest texts in `tests/texts.py` are. The texts were chosen by us and used for tuning, so real traffic will be worse than that. Of 4,255 paragraphs of technical documentation, which were not written for this test, two are stopped by mistake.
 
 - **Hundreds of extra fields hid an attack.** From the 301st value on, rules that need the start of a value did not work. Values that are checked together now each keep their own start and end.
+- **An overloaded sandbox let attacks pass.** What could not be tried because Docker started nothing went to the shop, and a staff code left it. It is held back now.
+- **A hanging disk stopped the whole site.** Records were written where visitors were answered, so everybody waited for the disk, once for 20 seconds in a run of three hours. A thread of its own writes now.
 - **Visitors with cookies in other scripts were locked out.** A cookie holding Chinese or Japanese text turned every page into an error 500. Headers now reach the site as they were sent.
 
 ## Detection, measured with attacks we did not choose
@@ -107,7 +109,7 @@ Each run is the **Full demo**: seven attacks on real holes, a scan, an attempt t
 
 ## Tests
 
-500 automated tests, see the [engineering audit](docs/engineering-audit.md#tests). It also holds the stress run with 14 kinds of attack at once, and what was not proven.
+533 automated tests, see the [engineering audit](docs/engineering-audit.md#tests). It also holds the stress run with 14 kinds of attack at once, and what was not proven.
 
 ## Still open
 

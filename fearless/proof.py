@@ -165,12 +165,17 @@ class Prover:
         try:
             answer = await sandbox.prove(self.code, case)
         except sandbox.SandboxUnavailable as error:
-            return verdict("unclear", f"No sandbox: {error}", "not replayed")
+            return verdict("unclear", f"No sandbox: {error}", self._failed())
         except Exception as error:
             log.exception("A replay failed")
-            return verdict("unclear", f"The replay failed: {type(error).__name__}", "not replayed")
+            return verdict("unclear", f"The replay failed: {type(error).__name__}", self._failed())
         name = "proven" if answer.get("proven") else "inert" if answer.get("inert") else "unclear"
         return {**verdict(name, answer["reason"], "sandbox replay", time.perf_counter() - started, answer.get("log", ())), "reach": answer.get("reach", {})}
+
+    def _failed(self):
+        """A sandbox that worked before and now fails is overloaded, perhaps on purpose. That must help nobody, so it
+        counts like a verdict that comes too late. Where no sandbox ever ran, the checks decide alone."""
+        return TOO_LATE if self.sharp else "not replayed"
 
     async def _behaviour(self, captured, top, token, latest):
         if top.attack_type in MEASURED:
@@ -192,7 +197,9 @@ class Prover:
         started = time.perf_counter()
         try:
             answer = await asyncio.wait_for(sandbox.reproduce(self.code, {"attack_type": top.attack_type, "requests": found, "only_captured": True}, warm=True), config.PROOF_SECONDS)
-        except (sandbox.SandboxUnavailable, asyncio.TimeoutError) as error:
-            return verdict("unclear", f"No verdict from the sandbox: {error or 'too slow'}", TOO_LATE if isinstance(error, asyncio.TimeoutError) else "not replayed")
+        except Exception as error:
+            if not isinstance(error, (sandbox.SandboxUnavailable, asyncio.TimeoutError)):
+                log.exception("A replay failed")
+            return verdict("unclear", f"No verdict from the sandbox: {error or 'too slow'}", TOO_LATE if isinstance(error, asyncio.TimeoutError) else self._failed())
         name = "proven" if answer.get("reproduced") else "inert"
         return verdict(name, f"{top.reason}. As a stranger: {answer['reason']}", "sandbox replay", time.perf_counter() - started, answer.get("log", ()))
