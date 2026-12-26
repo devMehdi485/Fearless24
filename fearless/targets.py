@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import programs
 from .config import CONSOLE_PORT, DATA, DRAIN_SECONDS, GATEWAY_PORT, HOST
 
 # The app exits when its stdin closes, so it can never outlive Fearless24.
@@ -106,7 +107,7 @@ while select.select([0], [], [], 120)[0] and (piece := os.read(0, 65536)):
             if self.beat:
                 self.beat.cancel()
                 self.name = self.name.rpartition("-")[0] + "-" + secrets.token_hex(4)
-            self.process = await asyncio.create_subprocess_exec(
+            self.process = await programs.start(
                 "docker", "run", "--name", self.name, *sandbox.LIMITS, "--tmpfs", "/srv/shop:size=4m,mode=1777", tag, "python", "-c", self.KEEPER,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=2**20)
             self.answers = asyncio.create_task(self._listen(self.process))

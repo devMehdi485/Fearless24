@@ -157,3 +157,58 @@ def test_the_sandbox_works_from_a_second_event_loop():
         return await asyncio.gather(*[sandbox.reproduce(APP, CASES["sqli-login"][1]) for _ in range(4)])
 
     assert all(verdict["proven"] for _ in range(2) for verdict in asyncio.run(crowd()))
+
+
+class Container:
+    """Stands in for "docker run": says READY after a while, or fails."""
+    container, returncode = "none", None
+
+    def __init__(self, seconds, works):
+        self.seconds, self.works, self.stdout, self.stderr = seconds, works, self, self
+
+    async def readline(self):
+        await asyncio.sleep(self.seconds)
+        return b"READY\n" if self.works else b""
+
+    async def read(self):
+        return b"no room for a container"
+
+
+def judges_from(monkeypatch, *containers):
+    started, left = [], list(containers)
+
+    async def start(*command, **options):
+        started.append(command)
+        return Container(*(left.pop(0) if len(left) > 1 else left[0]))
+
+    async def prepare():
+        return "image"
+
+    monkeypatch.setattr(sandbox.programs, "start", start)
+    monkeypatch.setattr(sandbox, "prepare", prepare)
+    monkeypatch.setattr(sandbox, "dismiss", lambda process: None)
+    return started
+
+
+def test_one_container_that_fails_does_not_end_the_wait_for_the_others(monkeypatch):
+    started = judges_from(monkeypatch, (0.1, False), (0.3, True))  # the first fails, all others start
+
+    async def story():
+        judges = sandbox.Judges()
+        return await asyncio.wait_for(asyncio.gather(*[judges.take() for _ in range(3)]), 5)
+
+    assert all(judge.works for judge in asyncio.run(story())) and len(started) == 4
+
+
+def test_when_docker_starts_nothing_everybody_hears_it_at_once(monkeypatch):
+    started = judges_from(monkeypatch, (0.1, False))
+
+    async def story():
+        judges = sandbox.Judges()
+        first = await asyncio.wait_for(asyncio.gather(*[judges.take() for _ in range(3)], return_exceptions=True), 5)
+        again = await asyncio.wait_for(asyncio.gather(judges.take(), return_exceptions=True), 5)
+        return first + again
+
+    told = asyncio.run(story())
+    assert [str(error) for error in told] == ["no room for a container"] * 4 and all(isinstance(error, sandbox.SandboxUnavailable) for error in told)
+    assert len(started) <= 8  # it does not try for ever

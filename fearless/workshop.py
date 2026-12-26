@@ -19,7 +19,7 @@ import secrets
 import tarfile
 import weakref
 
-from . import audit, config, sandbox
+from . import audit, config, programs, sandbox
 
 RUN_SECONDS, BUILD_SECONDS = 150, 900
 FENCE = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "1g", "--memory-swap", "1g", "--cpus", "2", "--pids-limit", "400", "--label", f"fearless24={sandbox.OWNER}"]
@@ -215,7 +215,7 @@ class Running:
                 command = ["docker", *fixed, image, *start]
             else:
                 command = ["docker", *fixed, "--tmpfs", "/app:size=256m,mode=1777,exec", "-w", "/app", image, "sh", "-c", f"tar xof - && {self.plan['start']}"]
-            self.app = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            self.app = await programs.start(*command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
             self.said = bytearray()
             self.reading = asyncio.create_task(self._listen())
             if not packed:
@@ -234,7 +234,7 @@ class Running:
     async def visit(self, job):
         ports = [service.get("port") for service in self.plan["services"].values() if service.get("port")]
         job = {"accounts": self.plan["accounts"], "watch": self.plan["watch"], "port": self.plan["port"], "other_ports": ports, "patience": 60 if ports else 30, **job}
-        process = await asyncio.create_subprocess_exec(
+        process = await programs.start(
             "docker", *self._run("visitor", "-i", "--read-only", "--network", self.room), await sandbox.prepare(), "python", "/opt/visitor.py",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         visit, ended = asyncio.create_task(process.communicate(json.dumps(job).encode())), asyncio.create_task(self.app.wait())

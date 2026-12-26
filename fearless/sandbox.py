@@ -10,6 +10,7 @@ import json
 import secrets
 import weakref
 
+from . import programs
 from .config import DATA, ROOT
 
 SANDBOX_DIR = ROOT / "sandbox"
@@ -46,7 +47,7 @@ def image_tag():
 
 async def _docker(*args, stdin=None, timeout=30):
     try:
-        process = await asyncio.create_subprocess_exec(
+        process = await programs.start(
             "docker", *args, stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
@@ -92,8 +93,8 @@ class Judges:
         judge, error = None, ""
         try:
             name = "fearless24-judge-" + secrets.token_hex(6)
-            process = await asyncio.create_subprocess_exec("docker", "run", "--name", name, *LIMITS, await prepare(), limit=2**24,
-                                                           stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            process = await programs.start("docker", "run", "--name", name, *LIMITS, await prepare(), limit=2**24,
+                                           stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             process.container = name
             try:
                 line = await asyncio.wait_for(process.stdout.readline(), 60)
@@ -108,6 +109,7 @@ class Judges:
             error = str(problem) if isinstance(problem, SandboxUnavailable) else "Docker is not installed"
         async with self.news:
             self.error = error
+            self.starting.discard(asyncio.current_task())  # whoever wakes up now sees what is really still on its way
             if judge:
                 self.idle.append(judge)
             self.news.notify_all()
@@ -125,13 +127,14 @@ class Judges:
         self.asking += 1
         try:
             async with self.news:
-                while True:
-                    self.keep()
-                    if self.idle:
-                        return self.idle.pop(0)
+                self.keep()
+                while not self.idle:
                     await self.news.wait()
-                    if self.error and not self.idle:
+                    if not self.error:
+                        self.keep()
+                    elif not self.idle and not self.starting:  # one container that failed says little while another is on its way
                         raise SandboxUnavailable(self.error)
+                return self.idle.pop(0)
         finally:
             self.asking -= 1
             self.keep()
@@ -151,6 +154,8 @@ class Judges:
             process.stdin.close()  # a judge ends when its input does
         await asyncio.gather(*[asyncio.wait_for(process.wait(), 10) for process in self.idle], return_exceptions=True)
         self.idle.clear()
+        if endings := [task for task in _endings if task.get_loop() is asyncio.get_running_loop()]:
+            await asyncio.wait(endings, timeout=10)  # containers that were thrown away a moment ago
 
 
 _judges = weakref.WeakKeyDictionary()
