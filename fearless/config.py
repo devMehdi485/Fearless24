@@ -128,7 +128,8 @@ PROOF_SECONDS = _int("PROOF_SECONDS", 8)  # how long a request that looks like a
 WARM_SANDBOXES = _int("WARM_SANDBOXES", 2)  # containers that stand ready, so that a verdict takes about a second
 DRAIN_SECONDS = _int("DRAIN_SECONDS", 60)  # how long an old version may finish its requests after a deployment
 UPKEEP_SECONDS = _int("UPKEEP_SECONDS", 60)
-AUTOPILOT = _int("AUTOPILOT", 0)  # 1: proven patches and rules go live by themselves, until somebody switches in the console
+AUTOPILOT = _int("AUTOPILOT", 1)  # 1, auto-patch: proven fixes go live by themselves. 0: a person approves each. The switch in the console counts once it was used
+MERGE_AFTER = _int("MERGE_AFTER", 30)  # seconds a pull request stands before it is merged, so that the repository's own checks can begin
 AUDIT_KEY_FILE = Path(_get("AUDIT_KEY_FILE")) if _get("AUDIT_KEY_FILE") else None  # seals the log of decisions. Best kept away from the database
 RETENTION_DAYS = _int("RETENTION_DAYS", 30)  # closed incidents, statistics and the decoy's log
 

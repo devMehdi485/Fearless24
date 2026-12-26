@@ -69,7 +69,7 @@ class System:
         self.brain.news = self.alerts.incident
         local = None if self.live.remote else lambda: {config.GITHUB_FILE: self.live.source}
         self.fleet = None if config.CHILD_KEY else Fleet(self.store)  # the process of one site looks after no others
-        self.guardian = self.brain.guardian = Guardian(self.store, self.llm, self.alerts, self.store.history, local)
+        self.guardian = self.brain.guardian = Guardian(self.store, self.llm, self.alerts, self.store.history, local, alone=lambda: self.policy.autopilot and not self.policy.observing)
         self.background = [asyncio.create_task(item) for item in (
             self.bus.consume(self._consume), self._watch_sandbox(), self.honeypot.invent_people(), self.alerts.run(), self._upkeep(), self.guardian.run(), *([self.fleet.run()] if self.fleet else []))]
         self.brain.resume()
@@ -113,6 +113,7 @@ class System:
             try:
                 self.store.tick()
                 self.policy.tick()
+                self.catch_up(code=False)
                 if self.gateway.site_up != was_up:
                     was_up = self.gateway.site_up
                     self.alerts.tell("site_up" if was_up else "site_down")
@@ -123,6 +124,13 @@ class System:
                     self.store.writer.leave(partial(self.honeypot.forget, config.RETENTION_DAYS))
             except Exception:
                 log.exception("The upkeep did not finish and runs again in a minute")
+
+    def catch_up(self, code=True):
+        """Fixes that waited for a person or for another try go live now, if the switch is on auto-patch."""
+        if self.policy.autopilot:
+            self.brain._spawn(self.brain.catch_up())
+            if code and self.guardian.connection:
+                self.guardian.spawn(self.guardian.follow())
 
     async def _consume(self, event):
         try:

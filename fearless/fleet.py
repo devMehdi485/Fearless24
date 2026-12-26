@@ -15,13 +15,13 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import config
+from . import config, programs
 
 log = logging.getLogger("fearless.fleet")
 LOCAL = ("127.0.0.1", "::1", "localhost")
 SETTINGS = {"SESSION_COOKIES", "ODD_RECORDS", "ODD_KILOBYTES", "ODD_ACCOUNTS", "REQUESTS_PER_MINUTE", "MAX_UPLOAD_MB", "SITE_TIMEOUT", "KEEP_HOST", "TRUSTED_PROXIES", "TRIAGE_AT"}
 NOT_SHARED = ("PROTECT_URL", "SITE_NAME", "START_MODE", "REDIS_URL", "QDRANT_URL", "GITHUB_REPO", "GITHUB_BASE", "CONSOLE_HTTPS", "CONSOLE_NAMES", "ADAPTION_API_KEY", "AUTOPILOT", *SETTINGS)
-FOR_ALL = ("TRUSTED_PROXIES", "REQUESTS_PER_MINUTE", "MAX_UPLOAD_MB", "SITE_TIMEOUT")  # what .env says about these counts for every site that says nothing else
+FOR_ALL = ("TRUSTED_PROXIES", "REQUESTS_PER_MINUTE", "MAX_UPLOAD_MB", "SITE_TIMEOUT", "AUTOPILOT")  # what .env says about these counts for every site that says nothing else
 PATIENCE = 30  # seconds that visitors are held back while a gate starts again, before they are told that nobody is there
 
 
@@ -106,8 +106,8 @@ class Child:
         self.open_door()
         self.starts = [at for at in self.starts if at > time.monotonic() - 300] + [time.monotonic()]
         with (self.folder / "output.txt").open("ab") as output:
-            self.process = await asyncio.create_subprocess_exec(sys.executable, "run.py", cwd=config.ROOT, env=self.environment(), stdin=asyncio.subprocess.PIPE, stdout=output, stderr=output,
-                                                                pass_fds=[self.door.fileno()] if self.door else ())
+            self.process = await programs.start(sys.executable, "run.py", cwd=config.ROOT, env=self.environment(), stdin=asyncio.subprocess.PIPE, stdout=output, stderr=output,
+                                                pass_fds=[self.door.fileno()] if self.door else ())
 
     def headers(self, user=("Fearless24", "admin")):
         return {"x-fearless24": "console", "x-fearless24-key": self.key, "x-fearless24-user": user[0].encode("ascii", "replace").decode(), "x-fearless24-role": user[1]}

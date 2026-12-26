@@ -17,8 +17,8 @@ from . import config
 
 log = logging.getLogger("fearless.alerts")
 PER_HOUR = 30  # an attacker must not be able to fill somebody's phone
-WORDS = {"attack": "Attack", "decision": "Your decision is needed", "site_down": "The site does not answer", "site_up": "The site answers again",
-         "finding": "The code has a new weak place", "pull_request": "A fix waits for you on GitHub"}
+WORDS = {"attack": "Attack", "decision": "Your decision is needed", "fixed": "Fixed and live, without a person", "site_down": "The site does not answer", "site_up": "The site answers again",
+         "finding": "The code has a new weak place", "pull_request": "A fix waits for you on GitHub", "merged": "A fix was merged without a person"}
 
 
 class Alerts:

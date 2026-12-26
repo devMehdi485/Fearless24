@@ -26,6 +26,7 @@ class Running:
         env = {**os.environ, "FEARLESS_DATA": str(folder / "data"), "FEARLESS_EXPORTS": str(folder / "exports"), "PYTHONIOENCODING": "utf-8"}
         # A space counts as set, so a developer's own .env cannot leak keys or services into the test.
         env.update(dict.fromkeys(("A2AGENT_API_KEY", "OPENROUTER_API_KEY", "FEATHERLESS_API_KEY", "REDIS_URL", "QDRANT_URL", "GITHUB_TOKEN", "GITHUB_REPO", "ADAPTION_API_KEY"), " "))
+        env["AUTOPILOT"] = "0"  # most stories are about a person who decides. Those in test_autopatch.py are not
         if os.environ.get("TEST_WITH_SERVICES"):  # the same story over Redis Streams and a Qdrant server
             env.update(REDIS_URL="redis://127.0.0.1:6379/9", QDRANT_URL="http://127.0.0.1:6333")
         return {**env, **settings}

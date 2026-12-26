@@ -19,6 +19,7 @@ class FakeGitHub:
             self.refs["owner/" + name] = {"main": self.commit(files)}
             self.pulls["owner/" + name] = []
         self.agreed, github = False, self
+        self.checks, self.review_needed, self.ways = ["success"], False, ("merge", "squash", "rebase")  # what the owner of the repository has set up
 
         class Page(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -43,7 +44,7 @@ class FakeGitHub:
                 data, status = github.reply(self.command, path, json.loads(body) if body else {})
                 self.answer(data, status, "application/gzip" if isinstance(data, bytes) else "application/json")
 
-            do_GET = do_POST = handle_one
+            do_GET = do_POST = do_PUT = do_PATCH = handle_one
 
             def log_message(self, *_):
                 pass
@@ -73,6 +74,22 @@ class FakeGitHub:
         pull = self.pulls[repo][number - 1]
         self.refs[repo]["main"], pull["merged"], pull["state"] = self.refs[repo][pull["head"]], True, "closed"
 
+    def merge_by_api(self, repo, pull, asked):
+        """As GitHub does it: three ways, by the rules of the repository, and only the commit that was asked for."""
+        head, main = self.refs[repo][pull["head"]], self.refs[repo]["main"]
+        if asked["sha"] != head:
+            return {"message": "Head branch was modified. Review and try the merge again."}, 409
+        if self.review_needed:
+            return {"message": "At least 1 approving review is required by reviewers with write access."}, 405
+        if asked["merge_method"] not in self.ways:
+            return {"message": f"{asked['merge_method']} is not allowed on this repository."}, 405
+        before, now, wanted = self.files(self.commits[head]["parents"][0]), self.files(main), self.files(head)
+        changed = {path: text for path, text in wanted.items() if before.get(path) != text}
+        if any(now.get(path) != before.get(path) for path in changed) or pull["state"] != "open":
+            return {"message": "Pull Request is not mergeable"}, 405
+        self.refs[repo]["main"], pull["merged"], pull["state"] = self.commit({**now, **changed}, asked["commit_title"], [main, head]), True, "closed"
+        return {"sha": self.refs[repo]["main"], "merged": True}, 200
+
     def reply(self, method, path, body):
         if path == "/user":
             return {"login": "owner"}, 200
@@ -83,7 +100,8 @@ class FakeGitHub:
             return {"message": "Not Found"}, 404
         repo, rest = match[1], match[2] or ""
         if not rest:
-            return {"full_name": repo, "default_branch": "main", "private": self.repositories[repo]["private"], "permissions": {"push": True}}, 200
+            return {"full_name": repo, "default_branch": "main", "private": self.repositories[repo]["private"], "permissions": {"push": True},
+                    **{f"allow_{name}": way in self.ways for way, name in (("merge", "merge_commit"), ("squash", "squash_merge"), ("rebase", "rebase_merge"))}}, 200
         if method == "GET" and rest.startswith("git/ref/heads/"):
             sha = self.refs[repo].get(rest[14:])
             return ({"object": {"sha": sha}}, 200) if sha else ({"message": "Not Found"}, 404)
@@ -98,10 +116,17 @@ class FakeGitHub:
                     archive.addfile(item, io.BytesIO(text.encode()))
             return content.getvalue(), 200
         if method == "GET" and rest.endswith("/check-runs"):
-            return {"check_runs": [{"conclusion": "success"}]}, 200
+            if self.checks is None:
+                return {"message": "Resource not accessible by personal access token"}, 403
+            return {"check_runs": [{"conclusion": end} for end in self.checks]}, 200
+        if method == "PUT" and rest.endswith("/merge"):
+            return self.merge_by_api(repo, self.pulls[repo][int(rest.split("/")[1]) - 1], body)
+        if method == "PATCH" and rest.startswith("pulls/"):
+            self.pulls[repo][int(rest[6:]) - 1].update(body)
+            return {}, 200
         if method == "GET" and rest.startswith("pulls/"):
             pull = self.pulls[repo][int(rest[6:]) - 1]
-            return {"state": pull["state"], "merged": pull["merged"]}, 200
+            return {"state": pull["state"], "merged": pull["merged"], "head": {"sha": self.refs[repo][pull["head"]]}, "mergeable_state": "blocked" if self.review_needed else "clean"}, 200
         if rest == "git/trees":
             return {"sha": self.keep(self.trees, {**self.trees[body["base_tree"]], **{item["path"]: item["content"] for item in body["tree"]}})}, 201
         if rest == "git/commits":

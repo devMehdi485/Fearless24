@@ -12,13 +12,15 @@ from . import config, reports, sandbox, source
 from .agents import NAMES, Investigator, Sentinel, Surgeon
 from .capture import route_shape
 from .detect import Signal, skeleton
-from .policy import FIELDS
+from .policy import ENOUGH, FIELDS
 
 log = logging.getLogger("fearless.brain")
 REPLAYABLE = {"sqli", "xss", "path_traversal", "command_injection", "prompt_injection", "auth_bypass"}  # carried by the request itself
 BEHAVIOURAL = {"idor", "brute_force", "credential_stuffing", "exfiltration"}
 PATCHABLE = REPLAYABLE | BEHAVIOURAL
 PATROL_EVERY = 50  # with a model available, Sentinel also samples clean traffic
+AUTO = "Auto-patch"  # who decided, in the timeline and in the log of decisions
+TRIES = 3  # how often a new version that does not start is tried before a person is asked
 DISMISS_AT = 75  # how sure the Investigator must be to close an alert, because that silences the next ones like it
 
 
@@ -35,6 +37,7 @@ class Brain:
         self.cleared = set()  # shapes the Investigator found harmless
         self.clean_seen = 0
         self.deploying = asyncio.Lock()
+        self.landing = set()  # incidents whose fix auto-patch is putting live right now
         self.guardian = None  # looks after the site's repository, see guardian.py
         self.news = lambda incident, what: None  # told about what a person should know, see alerts.py
 
@@ -75,6 +78,7 @@ class Brain:
                 self._spawn(self._operate(incident), incident)
             elif incident["status"] == "investigating":
                 self._spawn(self._investigate(incident), incident)
+        self._spawn(self.catch_up())
 
     # --- triage ----------------------------------------------------------------------
     def shape_of(self, event):
@@ -353,7 +357,7 @@ class Brain:
             if self.guardian and self.guardian.connection and not incident.get("code_fix"):
                 self._spawn(self._mend_the_code(incident))
             await self._write_rule(incident, note)
-            await self._autopilot(incident)
+            await self._autopatch(incident)
             return
         code = self.live.source
         plan = self.plan(incident, code)
@@ -366,27 +370,68 @@ class Brain:
         if result["status"] == "ready":
             incident["patch"] = {**result, "case": plan["case"]}
             incident["status"] = "patch_ready"
-            alone = self.policy is not None and self.policy.autopilot
-            note(f"Patch verified on attempt {result['attempts']}. " + ("The autopilot puts it live." if alone else "Waiting for a human to approve it."))
-            if not alone:
+            note(f"Patch verified on attempt {result['attempts']}. " + ("Auto-patch puts it live." if self.alone else "Waiting for a human to approve it."))
+            if not self.alone:
                 self.news(incident, "decision")
         else:
             incident["status"] = {"not_vulnerable": "contained", "unverified": "needs_attention", "failed": "needs_attention"}[result["status"]]
             note(result["reason"])
         self._export(incident)
-        await self._autopilot(incident)
+        await self._autopatch(incident)
 
-    async def _autopilot(self, incident):
-        """Puts a proven fix live without a person, where somebody decided that this is what they want."""
-        if self.policy is None or not self.policy.autopilot or incident["status"] != "patch_ready":
+    @property
+    def alone(self):
+        """Whether a proven fix goes live without a person. The switch in the console decides."""
+        return self.policy is not None and self.policy.autopilot
+
+    async def _autopatch(self, incident):
+        """Puts a proven fix live without a person."""
+        if not self.alone or incident["status"] != "patch_ready" or incident["patch"].get("thin") or incident["id"] in self.landing:
             return
-        if incident["patch"].get("thin"):
-            self.store.save(incident, "Too few honest requests are known here to put this rule live without a person", "Autopilot")
-            return
+        self.landing.add(incident["id"])
         try:
-            await self.approve(incident["id"], "Autopilot")
-        except Conflict as error:  # the fix is written again on top of the other one, and comes back here
-            self.store.save(incident, str(error), "Autopilot")
+            await self.approve(incident["id"], AUTO)
+        except Conflict:
+            pass  # another fix came first. This one is being written again on top of it, and comes back here
+        except sandbox.SandboxUnavailable as error:
+            self._once(incident, f"Not live yet, the sandbox could not test it again: {error}")
+        except RuntimeError as error:  # the new version did not start, so the old one goes on
+            patch = incident["patch"]
+            patch["tries"] = patch.get("tries", 0) + 1
+            if patch["tries"] >= TRIES:
+                incident["status"] = "needs_attention"
+                self.news(incident, "decision")
+            self.store.save(incident, f"Not live, the version before it goes on: {error}", AUTO)
+        else:
+            self.news(incident, "fixed")
+        finally:
+            self.landing.discard(incident["id"])
+
+    async def catch_up(self):
+        """Every minute, after a start and when somebody switches to auto-patch: what still waits although nobody has to decide."""
+        for incident in [item for item in self.store.incidents.values() if item["status"] == "patch_ready"]:
+            if self.alone and incident["patch"].get("thin") and incident["id"] not in self.landing:
+                await self._test_again(incident)
+            await self._autopatch(incident)
+
+    async def _test_again(self, incident):
+        """A rule that was tested on few honest requests. More may be known by now."""
+        result = await asyncio.to_thread(self.policy.propose, incident, list(self.store.history))
+        if incident["status"] != "patch_ready":  # a person was faster
+            return
+        if "rule" not in result:
+            incident["status"] = "needs_attention"
+            self.store.save(incident, f"The rule was tested again on newer requests. {result['reason']}", AUTO)
+            self.news(incident, "decision")
+        elif not result["thin"]:
+            incident["patch"] = self._rule(incident, result)
+            self.store.save(incident, f"The rule was tested again. {result['honest']} honest requests are known now, and all of them pass", AUTO)
+            self._export(incident)
+
+    def _once(self, incident, text, who=AUTO):
+        """The same trouble every minute is one line in the timeline."""
+        if text not in [entry["note"] for entry in incident["timeline"][-3:]]:
+            self.store.save(incident, text, who)
 
     async def _mend_the_code(self, incident):
         """The rule in front of the site is quick. The hole itself is closed in the repository."""
@@ -400,24 +445,28 @@ class Brain:
         note("Writing a rule and testing it against the recorded attack and the honest requests of this page")
         result = await asyncio.to_thread(self.policy.propose, incident, list(self.store.history))
         if "rule" in result:
-            rule = result["rule"]
-            incident["patch"] = {
-                "kind": "rule", "rule": rule, "thin": bool(result["thin"]), "engine": "rules", "attempts": 1, "steps": result["steps"], "damage": NAMES[incident["attack_type"]],
-                "explanation": f"New rule: {rule['title']}." + (f" Only {result['honest']} honest requests of this page are known so far, so watch its hits."
-                                                                 if result["thin"] else ""),
-                "diff": json.dumps({key: rule[key] for key in ("id", "kind", "title", "method", "route", "where", "name", "allow", "most") if rule.get(key)}, indent=2),
-            }
+            incident["patch"] = self._rule(incident, result)
             incident["status"] = "patch_ready"
-            alone = self.policy.autopilot and not result["thin"]
-            note("Rule verified. " + ("The autopilot puts it in force." if alone else "Waiting for a human to approve it."))
-            if not alone:
+            note("Rule verified. " + ("Waiting for a human to approve it." if not self.alone else "Auto-patch puts it in force." if not result["thin"] else
+                                      f"Only {result['honest']} honest requests of this page are known, too few to be sure that it stops nobody else. "
+                                      f"Auto-patch tests it again every minute and puts it in force from {ENOUGH} on."))
+            if not self.alone:
                 self.news(incident, "decision")
         else:
             incident["status"] = "needs_attention"
             note(result["reason"])
         self._export(incident)
 
-    # --- human decisions ---------------------------------------------------------------------
+    @staticmethod
+    def _rule(incident, result):
+        rule = result["rule"]
+        return {
+            "kind": "rule", "rule": rule, "thin": bool(result["thin"]), "engine": "rules", "attempts": 1, "steps": result["steps"], "damage": NAMES[incident["attack_type"]],
+            "explanation": f"New rule: {rule['title']}." + (f" Only {result['honest']} honest requests of this page are known so far, so watch its hits." if result["thin"] else ""),
+            "diff": json.dumps({key: rule[key] for key in ("id", "kind", "title", "method", "route", "where", "name", "allow", "most") if rule.get(key)}, indent=2),
+        }
+
+    # --- decisions, by a person or by auto-patch -----------------------------------------------
     def _get(self, incident_id, *allowed):
         incident = self.store.incidents.get(incident_id)
         if incident is None:
@@ -433,7 +482,7 @@ class Brain:
             if incident["patch"].get("kind") == "rule":
                 self.policy.add(incident["patch"]["rule"], who)
                 incident["status"] = "shielded"
-                self.store.save(incident, "Rule approved" + (". It takes effect in protect mode." if self.observing else " and in force"), who)
+                self.store.save(incident, ("Rule tested" if who == AUTO else "Rule approved") + (". It takes effect in protect mode." if self.observing else " and in force"), who)
                 self._export(incident)
                 return incident
             patch, code = incident["patch"], self.live.source
@@ -443,7 +492,7 @@ class Brain:
                 raise Conflict("Another patch changed this function. A new version is being written on top of it.")
             patched = source.splice(code, patch["handler"], patch["imports"], patch["helpers"], patch["function"])
             if patched != patch["patched_source"]:
-                self.store.save(incident, "Other patches went live since. Testing this one again on top of them.", "Surgeon")
+                self._once(incident, "Other patches went live since. Testing this one again on top of them.", "Surgeon")
                 verdict = await sandbox.verify(code, patched, patch["case"], self._regressions(incident))
                 if not verdict["passed"]:
                     self._rewrite(incident)
@@ -451,7 +500,7 @@ class Brain:
                 patch.update(steps=verdict["steps"], patched_source=patched, diff=source.unified_diff(code, patched))
             await self.live.deploy(patched)
             incident["status"] = "patched"
-            self.store.save(incident, f"Approved and live as version {self.live.version}, without downtime", who)
+            self.store.save(incident, f"{'Tested' if who == AUTO else 'Approved'} and live as version {self.live.version}, without downtime", who)
             self.store.audit(who, f"deployed the patch of {incident_id}", incident["title"])
             self.store.writer.leave(partial((config.DATA / "deployed_app.py").write_text, patched, encoding="utf-8"))
             self._export(incident)

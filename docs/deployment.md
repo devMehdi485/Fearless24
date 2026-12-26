@@ -14,6 +14,7 @@ visitor ── HTTPS ──> Caddy or nginx ──> Fearless24 ──> your site
 |---|---|---|
 | Stops attacks, watches the code, writes fixes | yes | yes |
 | **Proves** a fix by attacking your project before and after | yes | no, pull requests are drafts that say "not tested" |
+| **Auto-patch** merges proven fixes by itself | yes | no, only rules go live by themselves |
 | Good for | a server of its own | a quick start |
 
 Proving a fix means starting containers. A container that may do that controls the whole server, so the image does not ask for it.
@@ -94,7 +95,7 @@ Then open http://127.0.0.1:9000.
 
 **Sites → Protect a site** asks for three things: the repository, the address, and whether to watch or to protect at first. It then opens a gate on a port of its own, reads the code, and shows what to paste into Caddy, nginx and your DNS.
 
-For the repository, make a [fine-grained token](https://github.com/settings/personal-access-tokens) for that one repository with *Contents: read and write* and *Pull requests: read and write*. Fearless24 never merges, and never writes to your main branch.
+For the repository, make a [fine-grained token](https://github.com/settings/personal-access-tokens) for that one repository with *Contents: read and write* and *Pull requests: read and write*. It never pushes to your main branch. In protect mode with **Auto-patch**, which is the default, it merges the pull requests of proven fixes through GitHub, once the repository's own checks have passed. The rules of the repository stay in force: protect the branch and ask for a review if somebody shall look first, or switch the console to **Human approval**.
 
 ## 5. Close the side door
 

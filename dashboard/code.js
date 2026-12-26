@@ -30,7 +30,7 @@ function renderCode() {
   const open = code.findings.length;
   $("code-count").hidden = !open;
   $("code-count").textContent = open;
-  const key = JSON.stringify(code) + pickedFinding + me.role;
+  const key = JSON.stringify(code) + pickedFinding + me.role + latest?.autopilot + latest?.mode;
   if (key === shownCode) return;
   // Somebody may be typing here. A new audit must not wipe that out.
   const typing = $("repository").contains(document.activeElement) && document.activeElement.matches("input[type=text], input[type=password], input[type=search]");
@@ -64,7 +64,9 @@ function renderRepository() {
       flip("Open pull requests by itself", repo.auto, async (on) => {
         if (on && !repo.private && !confirm(`${repo.name} is public. A pull request shows everybody the weak place before the fix is merged. Open them by itself anyway?`)) { shownCode = ""; renderCode(); return; }
         await updateCode("/api/code/auto", { on });
-      }, repo.private ? "Only for fixes that passed all tests. Nothing is ever merged without you." : "Only for tested fixes. This repository is public, so each pull request shows the weak place to everybody."),
+      }, repo.private ? "Only for fixes that passed all tests." : "Only for tested fixes. This repository is public, so each pull request shows the weak place to everybody."),
+      el("p", { class: "quiet" }, !latest?.autopilot ? "Human approval: nothing is merged without you." : latest.mode === "observe" ? "Auto-patch: once this site is in protect mode, proven fixes are merged by themselves. While you only observe, nothing is merged."
+        : `Auto-patch: a proven fix is opened as a pull request and merged into ${repo.branch} by itself, once the repository's own checks have passed. If GitHub asks for a review, it waits for one.`),
       ...PERMISSIONS.map(([name, label, note]) => flip(label, code.may[name], (on) => updateCode(`/api/code/may/${name}`, { on }), note))));
 }
 

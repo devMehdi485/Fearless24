@@ -112,7 +112,7 @@ class Policy:
         """Whether a proven fix goes live by itself or waits for a person."""
         self.autopilot = bool(alone)
         self.store.put("autopilot", self.autopilot)
-        self.store.audit(who, "switched the autopilot on: proven fixes go live by themselves" if alone else "switched the autopilot off: every fix waits for a person")
+        self.store.audit(who, "switched to auto-patch: proven fixes go live by themselves" if alone else "switched to human approval: every fix waits for a person")
 
     def learn(self, kind, route, peak):
         """Called with the busiest minute of a visitor. While protecting, only what stayed inside the limits counts."""

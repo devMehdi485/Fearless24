@@ -98,7 +98,7 @@ def summary(store, policy, days):
         f"{count('patch_ready', 'needs_attention', 'watching')} waiting for a person",
     ]
     if fixed:
-        lines.append(f"- **Time from attack to approved fix:** {max(1, round(fixed[len(fixed) // 2] / 60))} minutes in the median")
+        lines.append(f"- **Time from attack to fix:** {max(1, round(fixed[len(fixed) // 2] / 60))} minutes in the median")
     attacks = sorted(((kind, *total) for kind, total in kinds.items() if kind), key=lambda row: -row[1])
     lines += ["", "## Attacks", "", *(["| Kind | Requests | Stopped |", "|---|---|---|", *(f"| {NAMES.get(kind, kind)} | {seen} | {stopped} |" for kind, seen, stopped in attacks)]
                                       if attacks else ["No attack was seen."])]

@@ -267,6 +267,7 @@ def build(system):
     async def switch(request: Request, mode: str):
         try:
             policy.switch(mode, request.state.user[0])
+            system.catch_up()
         except ValueError as error:
             raise HTTPException(404, str(error))
         return {"mode": policy.mode}
@@ -277,7 +278,7 @@ def build(system):
         """The few numbers of one site for the list of all sites."""
         open_ones = [item for item in store.incidents.values() if item["status"] in ("patch_ready", "needs_attention", "watching", "investigating", "patching")]
         return {"mode": policy.mode, "autopilot": policy.autopilot, "health": brain.health()["score"], "threat": brain.health()["threat"], "site_up": gateway.site_up, "requests": store.totals["requests"],
-                "stopped": store.totals["trapped"], "would_stop": store.totals["would_stop"], "overhead_ms": gateway.median_overhead(), "decisions": sum(item["status"] == "patch_ready" for item in open_ones), "open": len(open_ones),
+                "stopped": store.totals["trapped"], "would_stop": store.totals["would_stop"], "overhead_ms": gateway.median_overhead(), "decisions": 0 if policy.autopilot else sum(item["status"] == "patch_ready" for item in open_ones), "open": len(open_ones),
                 "repository": (guardian.connection or {}).get("name", ""), "findings": sum(item["id"] not in guardian.ignored for item in guardian.result["findings"]),
                 "pull_requests": sum(item["status"] == "proposed" for item in guardian.fixes.values())}
 
@@ -343,6 +344,7 @@ def build(system):
     @app.post("/api/autopilot")
     async def steer(request: Request, given: Switch):
         policy.steer(given.on, request.state.user[0])
+        system.catch_up()
         return {"autopilot": policy.autopilot}
 
     # --- the site's code ---------------------------------------------------------------

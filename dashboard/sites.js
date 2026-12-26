@@ -95,8 +95,8 @@ function drawWizard() {
       part(3, "How to begin", "", wizard.seen && wizard.seen.status >= 400 ? el("p", {}, el("span", { class: "pill warning" }, `The site answers with an error (${wizard.seen.status}). It can be protected all the same.`)) : el("p", {}, el("span", { class: "pill good" }, "The site answers.")),
         el("div", { class: "fields" }, el("label", {}, "Name", name)),
         el("label", { class: "check" }, observe, el("span", {}, "Watch first", el("span", { class: "quiet block" }, "Nothing is stopped. After a few days you see what would have been, then you switch over. Best for a site with real customers."))),
-        el("label", { class: "check" }, protect, el("span", {}, "Protect at once", el("span", { class: "quiet block" }, "Requests that are certainly attacks are refused from the first minute."))),
-        repository ? el("label", { class: "check" }, auto, el("span", {}, "Open pull requests by itself", el("span", { class: "quiet block" }, repository.private === true ? "For fixes that passed all tests. Nothing is merged without you." : "This repository is public or its state is unknown. A pull request may show the weak place to everybody before it is closed."))) : "",
+        el("label", { class: "check" }, protect, el("span", {}, "Protect at once", el("span", { class: "quiet block" }, "Requests that are certainly attacks are refused from the first minute. With auto-patch, proven fixes go live by themselves."))),
+        repository ? el("label", { class: "check" }, auto, el("span", {}, "Open pull requests by itself", el("span", { class: "quiet block" }, repository.private === true ? "For fixes that passed all tests." : "This repository is public or its state is unknown. A pull request may show the weak place to everybody before it is closed."))) : "",
         el("div", { class: "actions" }, guard(finish), el("button", { class: "plain", on: () => next({ step: 2, name: name.value }) }, "Back")))));
   if (step === 1) githubPicker(picker, { action: "Choose", skip: () => next({ repository: null, step: 2 }), done: async (choice) => next({ repository: choice, step: 2 }) });
   if (step === 2) url.focus();

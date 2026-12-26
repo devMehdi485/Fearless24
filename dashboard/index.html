@@ -19,7 +19,10 @@
         <button id="mode-observe" aria-pressed="false" title="Watch only. Every visitor reaches the site.">Observe</button>
         <button id="mode-protect" aria-pressed="false" title="Stop attacks before they reach the site.">Protect</button>
       </div>
-      <button id="autopilot" class="toggle" aria-pressed="false" title="On: a fix that passed its tests goes live without a person. Off: every fix waits for you.">Autopilot</button>
+      <div class="segmented" role="group" aria-label="When a fix has passed its tests">
+        <button id="fix-auto" aria-pressed="false" title="A fix that passed its tests in the sandbox goes live by itself, at once.">Auto-patch</button>
+        <button id="fix-human" aria-pressed="false" title="A fix that passed its tests waits until somebody approves it.">Human approval</button>
+      </div>
       <span id="user" class="quiet"></span>
       <button id="sign-out" class="plain" hidden>Sign out</button>
     </div>

@@ -24,11 +24,12 @@ Last updated: 25 December 2026. Setup, design and demo script are in the [README
 | Sentinel, Investigator and Surgeon agents | Done, tested, run live |
 | Decoy shop with files written by the AI and bait passwords | Done, tested, run live |
 | Docker sandbox that judges every patch | Done, tested, run live |
-| Human approval and deployment without downtime | Done, tested, run live |
+| Auto-patch: a fix that passed the sandbox goes live by itself. One switch in the dashboard asks for human approval instead | Done, tested with the demo shop. For repositories tested with a stand-in for GitHub |
+| Deployment without downtime | Done, tested, run live |
 | SOC dashboard and attack simulator (15 scenarios) | Done, run live |
 | Reports, patch files and training data as files | Done, tested |
 | Redis Streams and Qdrant server | Done, tested; the live demos used the built-in versions |
-| Pull requests on GitHub | Done, tested with a stand-in, never tried on a real repository |
+| Pull requests on GitHub, merged by auto-patch | Done, tested with a stand-in, never tried on a real repository |
 | Upload to Adaption | Done. On 25 December 2026 a real account received 30 examples from a live demo, and Adaption read all 30 |
 
 ## What was wrong and is fixed
@@ -122,7 +123,7 @@ Each run is the **Full demo**: attacks on every hole of the shop (seven at first
 
 ## Tests
 
-536 automated tests, see the [engineering audit](docs/engineering-audit.md#tests). It also holds the stress run with 14 kinds of attack at once, and what was not proven.
+567 automated tests, see the [engineering audit](docs/engineering-audit.md#tests). It also holds the stress run with 14 kinds of attack at once, and what was not proven.
 
 ## Still open
 
@@ -134,6 +135,7 @@ Each run is the **Full demo**: attacks on every hole of the shop (seven at first
 4. A first real pull request.
 5. A run of a night or longer, for the memory.
 6. Node.js fixes that are run, not only checked as text. Python and PHP were run.
+7. An automatic way back when a fix that passed its tests does harm later. Today a person has to undo it.
 
 The [engineering audit](docs/engineering-audit.md#before-it-stands-in-front-of-a-bank) says what a bank needs beyond that. Also open: billing, terms, a data processing agreement and a decision about where visitors' data may be processed.
 

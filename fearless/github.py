@@ -1,6 +1,7 @@
 """Everything Fearless24 does on GitHub: sign in, list repositories, read code, propose fixes, follow them up.
 
-It never pushes to an existing branch and never merges. A fix is a new branch and a pull request.
+It never pushes to an existing branch. A fix is a new branch and a pull request, and with auto-patch that request is
+merged through GitHub, which applies the rules of the repository.
 """
 import io
 import re
@@ -18,6 +19,10 @@ SKIPPED = re.compile(r"(?:^|/)(?:node_modules|vendor|dist|build|\.git|\.venv|ven
 
 class GitHubError(Exception):
     pass
+
+
+class Refused(GitHubError):
+    """GitHub does not merge this, for example because the branch needs a review. That is the owner's rule, and it stays."""
 
 
 def repository(text):
@@ -50,7 +55,7 @@ class GitHub:
         if reply.status_code >= 300:
             why = {401: "GitHub does not accept the token", 403: "The token may not do this, or GitHub's hourly limit is reached",
                    404: "GitHub does not know this, or the token may not see it"}.get(reply.status_code, f"GitHub answered {reply.status_code}")
-            raise GitHubError(f"{why} ({method} {path.split('?')[0]}): {reply.text[:200]}")
+            raise (Refused if reply.status_code in (403, 405, 409) else GitHubError)(f"{why} ({method} {path.split('?')[0]}): {reply.text[:200]}")
         return reply
 
     async def json(self, method, path, **options):
@@ -104,15 +109,27 @@ class GitHub:
         return {"number": opened["number"], "url": opened["html_url"], "commit": saved["sha"], "state": "open", "branch": branch, "opened_at": time.time()}
 
     async def follow(self, repo, number, commit=None):
-        """What became of a pull request, and what the repository's own checks say about it."""
+        """What became of a pull request, and what the repository's own checks say about it: "" for none, "running", "passed", "failed", or "hidden"."""
         pull = await self.json("GET", f"repos/{repo}/pulls/{number}")
         state = "merged" if pull.get("merged") or pull.get("merged_at") else pull.get("state", "open")
         checks = ""
         if state == "open" and commit:
-            runs = (await self.json("GET", f"repos/{repo}/commits/{commit}/check-runs")).get("check_runs", [])
+            try:
+                runs = (await self.json("GET", f"repos/{repo}/commits/{commit}/check-runs")).get("check_runs", [])
+            except Refused:  # a token for contents and pull requests only. "merge" below says in one word whether they passed
+                return {"state": state, "checks": "hidden", "merge": pull.get("mergeable_state") or "", "head": (pull.get("head") or {}).get("sha") or commit}
             ends = [run.get("conclusion") for run in runs]
             checks = "" if not runs else "failed" if any(end in ("failure", "timed_out", "cancelled") for end in ends) else "running" if None in ends else "passed"
-        return {"state": state, "checks": checks}
+        return {"state": state, "checks": checks, "merge": pull.get("mergeable_state") or "", "head": (pull.get("head") or {}).get("sha") or commit}
+
+    async def merge(self, repo, number, commit, title):
+        """Merges a pull request if it still holds exactly this commit. Raises Refused when the repository does not allow it."""
+        allowed = await self.json("GET", f"repos/{repo}")
+        way = next((name for name, setting in (("merge", "allow_merge_commit"), ("squash", "allow_squash_merge"), ("rebase", "allow_rebase_merge")) if allowed.get(setting) is not False), "merge")
+        return (await self.json("PUT", f"repos/{repo}/pulls/{number}/merge", json={"sha": commit, "merge_method": way, "commit_title": title}))["sha"]
+
+    async def close(self, repo, number):
+        await self.call("PATCH", f"repos/{repo}/pulls/{number}", json={"state": "closed"})
 
 
 def unpack(content):

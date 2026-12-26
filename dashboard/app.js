@@ -26,10 +26,10 @@ const plural = (count, word) => `${number(count)} ${word}${count === 1 ? "" : "s
 
 const STATUS = {
   investigating: ["Investigating", "warning"], watching: ["Watching", "warning"], patching: ["Writing patch", "serious"],
-  patch_ready: ["Patch ready for review", "serious"], patched: ["Patched", "good"], contained: ["Contained", "good"],
+  patch_ready: ["Patch ready", "serious"], patched: ["Patched", "good"], contained: ["Contained", "good"],
   needs_attention: ["Needs attention", "critical"], dismissed: ["False alarm", ""], shielded: ["Rule in force", "good"],
 };
-const RULE_STATUS = { patching: "Writing rule", patch_ready: "Rule ready for review" };
+const RULE_STATUS = { patching: "Writing rule", patch_ready: "Rule ready" };
 const SCENARIOS = [
   ["everything", "Full demo"], ["sqli", "SQL injection"], ["sqli_variant", "Same attack, new address"], ["xss", "XSS"], ["idor", "IDOR"],
   ["exfiltration", "Data theft"], ["brute_force", "Password guessing"], ["credential_stuffing", "Stolen passwords"],
@@ -97,9 +97,10 @@ function renderStatus(status) {
   const real = status.site.remote;
   renderSwitcher();
   $("simulation").hidden = real;
-  $("autopilot").setAttribute("aria-pressed", status.autopilot);
-  $("autopilot").textContent = status.autopilot ? "Autopilot on" : "Autopilot off";
-  $("autopilot").disabled = !mayDecide();
+  for (const [id, on] of [["fix-auto", status.autopilot], ["fix-human", !status.autopilot]]) {
+    $(id).setAttribute("aria-pressed", on);
+    $(id).disabled = !mayDecide();
+  }
   $("stopped-label").textContent = real ? "Stopped" : "Decoy";
   $("honeypot-title").textContent = real ? "Stopped visitors" : "Honeypot";
   for (const mode of ["observe", "protect"]) {
@@ -232,7 +233,7 @@ function pipeline(item, inCode) {
     proof === "proven" ? ["Proven", "done", item.proof.seconds ? `${item.proof.seconds} s in the sandbox` : "in the sandbox"] : inCode?.level === "proven" ? ["Proven", "done", "on a copy of your project"]
       : item.code_fix === "looking" ? ["Proven", "now", "on a copy of your project"] : proof === "inert" ? ["Proven", "none", "harmless"] : ["Proven", "none", remote() ? (code?.repository ? "no copy could be tried" : "needs the repository") : "not replayed"],
     patch ? ["Fixed", "done", patch.kind === "rule" ? "rule tested" : "patch tested"] : item.status === "patching" ? ["Fixed", "now", "being written"] : ["Fixed", item.status === "needs_attention" ? "bad" : "none", item.status === "needs_attention" ? "needs a person" : out ? "" : "nothing to fix"],
-    live ? ["Live", "done", patch?.kind === "rule" ? "rule in force" : "without downtime"] : item.status === "patch_ready" ? ["Live", "wait", "waits for you"] : ["Live", "none", ""]];
+    live ? ["Live", "done", patch?.kind === "rule" ? "rule in force" : "without downtime"] : item.status === "patch_ready" ? ["Live", latest?.autopilot && !patch?.thin ? "now" : "wait", !latest?.autopilot ? "waits for you" : patch?.thin ? "waits for more visitors" : "going live by itself"] : ["Live", "none", ""]];
   if (remote() && (inCode || code?.repository)) {
     const pull = inCode?.pull_request;
     steps.push(pull ? ["Pull request", "done", `number ${pull.number}, ${pull.state}`] : inCode ? ["Pull request", ["writing", "testing"].includes(inCode.status) ? "now" : "wait", FIX[inCode.status]?.[0].toLowerCase() ?? ""] : item.code_fix === "looking" ? ["Pull request", "now", "being prepared"] : ["Pull request", "none", item.code_fix === "none" ? "place not found" : ""]);
@@ -250,7 +251,7 @@ function proofLog(proof) {
 function renderDetail() {
   const item = incidents.get(selected);
   const inCode = item && code?.fixes.find((fix) => fix.id === item.code_fix);
-  const fingerprint = item ? JSON.stringify(item) + JSON.stringify(inCode ?? "") + latest?.github + latest?.mode + me.role : "";
+  const fingerprint = item ? JSON.stringify(item) + JSON.stringify(inCode ?? "") + latest?.github + latest?.mode + latest?.autopilot + me.role : "";
   if (fingerprint === shownDetail) return;
   shownDetail = fingerprint;
   if (!item) {
@@ -273,11 +274,11 @@ function renderDetail() {
     el("span", {}, "From ", el("b", {}, [...new Set(item.actors.map((actor) => actor.ip))].slice(0, 6).join(", ")))), pipeline(item, inCode));
 
   if (item.status === "patch_ready" && isRule) {
-    body.push(el("div", { class: "callout" }, el("b", {}, "This rule passed its tests. Review it, then decide."),
+    body.push(el("div", { class: "callout" }, el("b", {}, latest?.autopilot ? "This rule passed its tests on few honest requests. It goes live by itself once enough are known. You can decide now." : "This rule passed its tests. Review it, then decide."),
       el("div", { class: "actions" }, act("Switch on this rule", "approve", { class: "primary" }, () => toast(latest.mode === "observe" ? "The rule is on. It takes effect in protect mode." : "The rule is in force.")), act("Reject", "reject"))));
   } else if (item.status === "patch_ready") {
-    body.push(el("div", { class: "callout" }, el("b", {}, "This patch closed the hole in the sandbox. Review it, then decide."),
-      el("div", { class: "actions" }, act("Approve and deploy", "approve", { class: "primary" }, () => toast(`${item.id} is patched and live.`)), act("Reject", "reject"))));
+    body.push(el("div", { class: "callout" }, el("b", {}, latest?.autopilot ? "This patch closed the hole in the sandbox. It goes live by itself." : "This patch closed the hole in the sandbox. Review it, then decide."),
+      latest?.autopilot ? "" : el("div", { class: "actions" }, act("Approve and deploy", "approve", { class: "primary" }, () => toast(`${item.id} is patched and live.`)), act("Reject", "reject"))));
   }
   const actions = [];
   if (isRule) actions.push(file("rule.json", "Rule file"));
@@ -329,7 +330,7 @@ function renderRules() {
     el("td", { class: "fixed" }, el("span", { class: "pill " + (rule.on ? "good" : "") }, rule.on ? "On" : "Off")),
     el("td", {}, el("div", { class: "actions" }, small(rule.on ? "Switch off" : "Switch on", () => change(rule, rule.on ? "off" : "on"), `${rule.on ? "Switch off" : "Switch on"} ${rule.id}`),
       small("Delete", () => confirm(`Delete ${rule.id}? ${rule.title}`) && change(rule, "delete"), `Delete ${rule.id}`)))]));
-  if (!rules.length) nothing($("rules"), "No rules yet. A rule appears here once somebody approves it, or excuses a false alarm.");
+  if (!rules.length) nothing($("rules"), "No rules yet. A rule appears here once it is in force, or once somebody excuses a false alarm.");
 }
 let shownLocked = "";
 function renderLocked(visitors) {
@@ -490,12 +491,16 @@ $("lookup").addEventListener("submit", async (event) => {
     $("found").hidden = false;
   } catch (error) { $("found").hidden = true; toast(error.message); }
 });
-$("autopilot").addEventListener("click", attempt(() => $("autopilot"), async () => {
-  const on = !latest.autopilot;
-  if (on && !confirm(remote() ? "Switch the autopilot on? Rules that passed their tests take effect without asking you." : "Switch the autopilot on? Patches that passed their tests go live without asking you.")) return;
-  latest.autopilot = (await call("/api/autopilot", "POST", { on })).autopilot;
-  toast(on ? "Proven fixes go live by themselves from now on." : "Every fix waits for you again.");
-}));
+for (const [id, on] of [["fix-auto", true], ["fix-human", false]]) {
+  $(id).addEventListener("click", attempt(() => $(id), async () => {
+    if (latest.autopilot === on) return;
+    if (on && !confirm(remote() ? "Switch to auto-patch? Rules that passed their tests take effect, and proven fixes are merged into your branch, without asking you. This includes those that wait now."
+      : "Switch to auto-patch? Patches that passed their tests go live without asking you. This includes those that wait now.")) return;
+    await call("/api/autopilot", "POST", { on });
+    await load();
+    toast(on ? "Proven fixes go live by themselves from now on." : "From now on every fix waits for your approval.");
+  }));
+}
 $("scenarios").replaceChildren(...SCENARIOS.map(([name, label]) => {
   const button = el("button", { class: name === "everything" ? "primary" : "" }, label);
   button.dataset.name = name;
